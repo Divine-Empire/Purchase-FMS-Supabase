@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/utils/supabase/server";
 import { ltoSupabase } from "@/utils/supabase/lto-server";
+import { setItemCommonFields } from "@/utils/supabase/lto-item-common";
 import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
 import { generateItemCode } from "@/app/api/helper/itemCodeGenerator";
@@ -212,14 +213,14 @@ export async function POST(request: NextRequest) {
       const { error: catalogUpdateError } = await ltoSupabase
         .from("lto_items")
         .update({
-          item_category: trimmedCategory,
           item_code: itemCode,
-          purchaser: trimmedPurchaser,
           updated_at: new Date().toISOString(),
           updated_by: "pfms-indent-approval",
         })
         .eq("uuid", catalogItem.uuid);
       if (catalogUpdateError) throw catalogUpdateError;
+      // Category / purchaser live on the item's common (shared by its sibling items).
+      await setItemCommonFields(ltoSupabase, catalogItem.uuid, { category: trimmedCategory, purchaser: trimmedPurchaser }, "pfms-indent-approval");
 
       // Backfill every OTHER pending indent raised against this same item name that's still
       // unresolved (itemCode blank) — so two indents for the same new item never end up with

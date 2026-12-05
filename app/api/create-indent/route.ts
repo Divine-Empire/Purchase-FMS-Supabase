@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/utils/supabase/server";
 import { ltoSupabase } from "@/utils/supabase/lto-server";
+import { COMMON_FIELDS_EMBED, withCommonFields } from "@/utils/supabase/lto-item-common";
 import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
 
@@ -35,10 +36,11 @@ async function getPurchaserMap(itemNames: string[]): Promise<Record<string, stri
   const map: Record<string, string | null> = {};
   if (uniqueNames.length === 0) return map;
 
-  const { data, error } = await ltoSupabase
+  const { data: rows, error } = await ltoSupabase
     .from("lto_items")
-    .select("item_name, purchaser")
+    .select(`item_name, ${COMMON_FIELDS_EMBED}`)
     .in("item_name", uniqueNames);
+  const data = (rows || []).map(withCommonFields);
 
   if (error) {
     console.error("Error fetching purchaser map:", error);
@@ -65,7 +67,7 @@ async function findUnregisteredItems(items: { itemName: string; category: string
     .filter((i) => i.itemName);
   if (wanted.length === 0) return [];
 
-  const data = await fetchAllRows("lto_items", "item_name, item_category", ltoSupabase);
+  const data = (await fetchAllRows("lto_items", `item_name, ${COMMON_FIELDS_EMBED}`, ltoSupabase)).map(withCommonFields);
 
   const registeredByNameAndCategory = new Set(
     (data || []).map((r: any) => `${(r.item_name || "").trim().toLowerCase()}|${(r.item_category || "").trim().toLowerCase()}`)

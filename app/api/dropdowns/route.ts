@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { supabase } from "@/utils/supabase/server";
 import { ltoSupabase } from "@/utils/supabase/lto-server";
+import { COMMON_FIELDS_EMBED, withCommonFields, setItemCommonFields } from "@/utils/supabase/lto-item-common";
 import { randomUUID } from "crypto";
 import { OFFICE_HOURS } from "@/app/api/helper/plannedCalculator";
 import { generateItemCode } from "@/app/api/helper/itemCodeGenerator";
@@ -204,11 +205,10 @@ export async function GET(request: Request) {
     // 2. Fetch all catalog items using the batching loop. Source: lto_items (the shared
     // Lead-To-Order/OTP/Service item catalog, now PFMS's source of truth too — see
     // utils/supabase/lto-server.ts). pfms_item_master is kept around unused, not dropped.
-    const itemRows = await fetchAllRows(
-      "lto_items",
-      "uuid, item_code, item_category, item_name, purchaser",
-      ltoSupabase
-    );
+    // Category / purchaser come from the item's common (lto_item_commons).
+    const itemRows = (
+      await fetchAllRows("lto_items", `uuid, item_code, item_name, ${COMMON_FIELDS_EMBED}`, ltoSupabase)
+    ).map(withCommonFields);
 
     // 3. Fetch all vendors using the batching loop
     const vendorRows = await fetchAllRows(
@@ -443,17 +443,20 @@ export async function POST(request: Request) {
 
       // Writes into lto_items — the shared item catalog (Lead-To-Order/OTP/Service also read
       // this). uuid/created_at/updated_at all default on the table itself.
-      const { error } = await ltoSupabase
+      // Category / purchaser are then set on the item's common (shared by its Basic /
+      // Lite / UT items; the common is created or linked by a DB trigger on insert).
+      const { data: inserted, error } = await ltoSupabase
         .from("lto_items")
         .insert({
           item_code: itemCode,
-          item_category: category.trim(),
           item_name: itemName.trim(),
-          purchaser: purchaser?.trim() || null,
           updated_by: "pfms-item-master",
-        });
+        })
+        .select("uuid")
+        .single();
 
       if (error) throw error;
+      await setItemCommonFields(ltoSupabase, inserted.uuid, { category: category.trim(), purchaser: purchaser?.trim() || null }, "pfms-item-master");
       return NextResponse.json({ success: true, itemCode });
     }
 
@@ -475,15 +478,15 @@ export async function POST(request: Request) {
         .from("lto_items")
         .update({
           item_code: itemCode?.trim() || null,
-          item_category: category.trim(),
           item_name: itemName.trim(),
-          purchaser: purchaser?.trim() || null,
           updated_at: new Date().toISOString(),
           updated_by: "pfms-item-master",
         })
         .eq("uuid", id);
 
       if (error) throw error;
+      // Category / purchaser live on the item's common (shared by its sibling items).
+      await setItemCommonFields(ltoSupabase, id, { category: category.trim(), purchaser: purchaser?.trim() || null }, "pfms-item-master");
       return NextResponse.json({ success: true });
     }
 
@@ -605,12 +608,13 @@ export async function POST(request: Request) {
         return NextResponse.json({ success: false, error: "Missing indentNos" }, { status: 400 });
       }
 
-      const { data: target, error: targetError } = await ltoSupabase
+      const { data: targetRow, error: targetError } = await ltoSupabase
         .from("lto_items")
-        .select("item_code, item_category, item_name")
+        .select(`item_code, item_name, ${COMMON_FIELDS_EMBED}`)
         .eq("uuid", toItemId)
         .maybeSingle();
       if (targetError) throw targetError;
+      const target = targetRow ? withCommonFields(targetRow) : null;
       if (!target) {
         return NextResponse.json({ success: false, error: "Target item not found in Item Master" }, { status: 404 });
       }

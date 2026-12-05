@@ -32,6 +32,18 @@ export const STAGES = [
     { num: 21, name: "Master", slug: "master", icon: Database },
 ];
 
+// Master's sub-stages — SSS/LTO's own Master pages use this exact "sidebar group with a flat
+// list of sub-routes" pattern (see components/sidebar.tsx). Access is still gated at the whole
+// "Master" stage level (admin-only, see isPageAllowed in sidebar.tsx) — no per-sub-stage
+// permissions yet, matching current PFMS behavior.
+export const MASTER_SUB_STAGES = [
+    { slug: "dropdowns", name: "Dropdown Fields" },
+    { slug: "items", name: "Items Master" },
+    { slug: "vendors", name: "Vendors Master" },
+    { slug: "stage-master", name: "Stage Master" },
+    { slug: "holidays", name: "Holidays" },
+];
+
 export const PAGE_ACCESS_OPTIONS = [
     "Dashboard",
     "Create Indent",

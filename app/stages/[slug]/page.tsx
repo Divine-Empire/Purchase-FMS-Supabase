@@ -27,7 +27,6 @@ import ImsPage from "@/stage-pages/ims/ims";
 import DamagedRecords from "@/stage-pages/damaged-records/damaged-records";
 import OrderCancelPage from "@/stage-pages/order-cancel/order-cancel";
 import SettingsPage from "@/stage-pages/settings/SettingsPage";
-import DropdownsMaster from "@/stage-pages/master/dropdownsMaster";
 
 const stageComponents: Record<string, React.ComponentType> = {
     "create-indent": CreateIndent,
@@ -55,7 +54,8 @@ const stageComponents: Record<string, React.ComponentType> = {
     "damaged-records": DamagedRecords,
     "order-cancel": OrderCancelPage,
     "settings": SettingsPage,
-    "master": DropdownsMaster,
+    // "master" is handled by the literal app/stages/master/ route tree (its own index
+    // redirect + [substage] dispatcher) — see lib/constants.ts MASTER_SUB_STAGES.
 };
 
 export default function StagePage() {

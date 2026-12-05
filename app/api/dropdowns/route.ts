@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { supabase } from "@/utils/supabase/server";
 import { ltoSupabase } from "@/utils/supabase/lto-server";
-import { COMMON_FIELDS_EMBED, withCommonFields, setItemCommonFields } from "@/utils/supabase/lto-item-common";
+import { COMMON_FIELDS_EMBED, withCommonFields, setItemCommonFields, DuplicateCommonNameError } from "@/utils/supabase/lto-item-common";
 import { randomUUID } from "crypto";
 import { OFFICE_HOURS } from "@/app/api/helper/plannedCalculator";
 import { generateItemCode } from "@/app/api/helper/itemCodeGenerator";
@@ -23,15 +23,22 @@ const DROPDOWN_CATEGORIES = [
   "Reject Type (QC)",
 ] as const;
 
-async function fetchAllRows(tableName: string, selectQuery: string, client: typeof supabase = supabase) {
+async function fetchAllRows(
+  tableName: string,
+  selectQuery: string,
+  client: typeof supabase = supabase,
+  applyFilter?: (query: any) => any
+) {
   let allRows: any[] = [];
   let page = 0;
   const pageSize = 1000;
   while (true) {
-    const { data, error } = await client
+    let query = client
       .from(tableName)
       .select(selectQuery)
       .range(page * pageSize, (page + 1) * pageSize - 1);
+    if (applyFilter) query = applyFilter(query);
+    const { data, error } = await query;
 
     if (error) throw error;
     if (!data || data.length === 0) break;
@@ -40,6 +47,14 @@ async function fetchAllRows(tableName: string, selectQuery: string, client: type
     page++;
   }
   return allRows;
+}
+
+// Single dropdown category's option list (pfms_dropdown filtered server-side), used by the
+// Master page's per-sub-stage lazy fetch below — each sub-stage only needs one or two
+// categories, not the full table scan the combined GET below does for all of them at once.
+async function fetchDropdownCategoryOptions(category: string): Promise<string[]> {
+  const rows = await fetchAllRows("pfms_dropdown", "value", supabase, (q) => q.eq("category", category));
+  return Array.from(new Set(rows.map((r: any) => r.value?.trim()).filter(Boolean)));
 }
 
 /**
@@ -185,8 +200,22 @@ export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
     if (searchParams.get("report") === "mismatches") {
-      const report = await buildMismatchReport();
-      return NextResponse.json({ success: true, ...report });
+      // The remap picker (Master > Items/Vendors "Fix Mismatched" tool) needs to search
+      // across the WHOLE catalog, not just whatever page the Items tab currently has
+      // loaded (see section="items" below, which is paginated) — so this still fetches
+      // every item in one go. It's only requested when an admin opens that tool, not on
+      // every Items tab load, so the full scan's cost is fine here.
+      const [report, itemOptionRows] = await Promise.all([
+        buildMismatchReport(),
+        fetchAllRows("lto_items", `uuid, item_code, item_name, ${COMMON_FIELDS_EMBED}`, ltoSupabase),
+      ]);
+      const itemOptions = itemOptionRows.map(withCommonFields).map((r: any) => ({
+        id: r.uuid,
+        itemCode: (r.item_code || "").trim(),
+        category: (r.item_category || "").trim(),
+        itemName: (r.item_name || "").trim(),
+      }));
+      return NextResponse.json({ success: true, ...report, itemOptions });
     }
 
     // Preview-only: what code WOULD be generated for this category right now, so the Add
@@ -197,6 +226,138 @@ export async function GET(request: Request) {
     if (previewCategory) {
       const itemCode = await generateItemCode(previewCategory);
       return NextResponse.json({ success: true, itemCode });
+    }
+
+    // Lightweight per-sub-stage payloads for the Master page's lazy fetching (see
+    // stage-pages/master/dropdownsMaster.tsx fetchSection) — each only touches the table(s)
+    // that sub-stage actually needs, instead of the full combined scan below. The no-`section`
+    // request (every other stage page's existing call) keeps getting the full response as-is.
+    const section = searchParams.get("section");
+
+    if (section === "dropdowns") {
+      const dropdownRows = await fetchAllRows("pfms_dropdown", "category, value");
+      const optionsByCategory: Record<string, string[]> = {};
+      for (const row of dropdownRows as any[]) {
+        const cat = row.category?.trim();
+        const val = row.value?.trim();
+        if (!cat || !val) continue;
+        if (!optionsByCategory[cat]) optionsByCategory[cat] = [];
+        if (!optionsByCategory[cat].includes(val)) optionsByCategory[cat].push(val);
+      }
+      const getOptions = (category: string) => optionsByCategory[category] || [];
+      return NextResponse.json({
+        success: true,
+        data: {
+          createdByOptions: getOptions("Created By"),
+          warehouseOptions: getOptions("Wharehouse"),
+          uomOptions: getOptions("UOM"),
+          paymentTermsOptions: getOptions("Payment Terms (Stage3)"),
+          approvedByOptions: getOptions("Approved By"),
+          transporterOptions: getOptions("Transporter"),
+          purchaserOptions: getOptions("Purchaser"),
+          accountsOptions: getOptions("Accounts"),
+          engineersOptions: getOptions("Engineers"),
+          responsiblePersonOptions: getOptions("Responsible Person"),
+          qcChecklistOptions: getOptions("QC-Checklist"),
+          rejectTypeQcOptions: getOptions("Reject Type (QC)"),
+        },
+      });
+    }
+
+    if (section === "items") {
+      // Server-side search + pagination — mirrors Lead-To-Order-Supabase-New's own Master >
+      // Items list (src/pages/Master/Items.jsx): the Items Master tab fetches one block of
+      // rows at a time (see `from`/`to`, set by the client to a 5-page/100-row block) instead
+      // of this catalog's full ~5000+ rows, and reuses lto_items' existing `search_text`
+      // trigram index (see Lead-To-Order-Supabase-New/Database/48_item_refactor_batch1.sql)
+      // for the search filter instead of scanning + filtering client-side.
+      const search = (searchParams.get("search") || "").trim();
+      const from = Math.max(0, parseInt(searchParams.get("from") || "0", 10) || 0);
+      const to = Math.max(from, parseInt(searchParams.get("to") || "99", 10) || 99);
+
+      let itemsQuery = ltoSupabase
+        .from("lto_items")
+        .select(`uuid, item_code, item_name, ${COMMON_FIELDS_EMBED}`, { count: "exact" });
+      if (search) itemsQuery = itemsQuery.ilike("search_text", `%${search.toUpperCase()}%`);
+      itemsQuery = itemsQuery.order("item_name", { ascending: true }).range(from, to);
+
+      const [itemsResult, purchaserOptions] = await Promise.all([
+        itemsQuery,
+        fetchDropdownCategoryOptions("Purchaser"),
+      ]);
+      if (itemsResult.error) throw itemsResult.error;
+
+      const items = (itemsResult.data || []).map(withCommonFields).map((r: any) => ({
+        id: r.uuid,
+        itemCode: (r.item_code || "").trim(),
+        category: (r.item_category || "").trim(),
+        itemName: (r.item_name || "").trim(),
+        purchaser: (r.purchaser || "").trim(),
+        commonItemName: (r.common_item_name || "").trim(),
+        gstPercent: r.gst_percent ?? null,
+        hsnCode: (r.hsn_code || "").trim(),
+      }));
+      return NextResponse.json({
+        success: true,
+        data: { items, totalCount: itemsResult.count || 0, purchaserOptions },
+      });
+    }
+
+    // Distinct item categories, for the Add/Edit Item modal's category dropdown — fetched
+    // once (lazily, when that modal first opens) and cached client-side, independent of the
+    // Items tab's own paginated/searched list above, since the category dropdown needs the
+    // full set regardless of which page or search is currently showing.
+    if (section === "item-categories") {
+      const rows = await fetchAllRows("lto_item_commons", "item_category", ltoSupabase);
+      const categories = Array.from(
+        new Set((rows || []).map((r: any) => r.item_category?.trim()).filter(Boolean))
+      ).sort();
+      return NextResponse.json({ success: true, data: { categories } });
+    }
+
+    if (section === "vendors") {
+      const vendorRows = await fetchAllRows("pfms_vendor-master", 'id, "Vendor Code", "Vendor List"');
+      const vendors = (vendorRows || []).map((r: any) => ({
+        id: r.id,
+        vendorCode: r["Vendor Code"]?.trim() || "",
+        vendorName: r["Vendor List"]?.trim() || "",
+      }));
+      return NextResponse.json({ success: true, data: { vendors } });
+    }
+
+    if (section === "responsible") {
+      const [responsibleRows, responsiblePersonOptions] = await Promise.all([
+        fetchAllRows("pfms_tat", "id, stage_name, duration_in_minutes, responsible_persons"),
+        fetchDropdownCategoryOptions("Responsible Person"),
+      ]);
+      const responsiblePersons = (responsibleRows || []).map((r: any) => ({
+        id: r.id,
+        stageName: r.stage_name,
+        durationMinutes: r.duration_in_minutes,
+        responsibleNames: Array.isArray(r.responsible_persons) ? r.responsible_persons : [],
+      }));
+      return NextResponse.json({
+        success: true,
+        data: { responsiblePersons, responsiblePersonOptions, officeHours: OFFICE_HOURS },
+      });
+    }
+
+    if (section === "holidays") {
+      let holidayRows: any[] = [];
+      try {
+        holidayRows = await fetchAllRows("pfms_holidays", "id, holiday_date, day, holiday_name");
+      } catch (err) {
+        console.error("Error fetching holidays in dropdowns GET (section=holidays):", err);
+      }
+      const holidays = (holidayRows || [])
+        .map((r: any) => ({
+          id: r.id,
+          date: r.holiday_date,
+          day: r.day || "",
+          name: r.holiday_name || "",
+        }))
+        .sort((a: any, b: any) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+      return NextResponse.json({ success: true, data: { holidays } });
     }
 
     // 1. Fetch all dropdown options (normalized category/value pairs)
@@ -285,6 +446,9 @@ export async function GET(request: Request) {
       category: (r.item_category || "").trim(),
       itemName: (r.item_name || "").trim(),
       purchaser: (r.purchaser || "").trim(),
+      commonItemName: (r.common_item_name || "").trim(),
+      gstPercent: r.gst_percent ?? null,
+      hsnCode: (r.hsn_code || "").trim(),
     }));
 
     const vendors = (vendorRows || []).map((r: any) => ({
@@ -424,7 +588,7 @@ export async function POST(request: Request) {
     }
 
     if (action === "addItem") {
-      const { category, itemName, purchaser } = body;
+      const { category, itemName, purchaser, commonItemName, gstPercent, hsnCode } = body;
       if (!category || !itemName) {
         return NextResponse.json({ success: false, error: "Missing category or itemName" }, { status: 400 });
       }
@@ -443,8 +607,9 @@ export async function POST(request: Request) {
 
       // Writes into lto_items — the shared item catalog (Lead-To-Order/OTP/Service also read
       // this). uuid/created_at/updated_at all default on the table itself.
-      // Category / purchaser are then set on the item's common (shared by its Basic /
-      // Lite / UT items; the common is created or linked by a DB trigger on insert).
+      // Category / purchaser / common name / GST / HSN are then set on the item's common
+      // (shared by its Basic / Lite / UT items; the common is created or linked by a DB
+      // trigger on insert).
       const { data: inserted, error } = await ltoSupabase
         .from("lto_items")
         .insert({
@@ -456,12 +621,30 @@ export async function POST(request: Request) {
         .single();
 
       if (error) throw error;
-      await setItemCommonFields(ltoSupabase, inserted.uuid, { category: category.trim(), purchaser: purchaser?.trim() || null }, "pfms-item-master");
+      try {
+        await setItemCommonFields(
+          ltoSupabase,
+          inserted.uuid,
+          {
+            category: category.trim(),
+            purchaser: purchaser?.trim() || null,
+            commonItemName: commonItemName?.trim() || null,
+            gstPercent: gstPercent === "" || gstPercent === undefined || gstPercent === null ? null : Number(gstPercent),
+            hsnCode: hsnCode?.trim() || null,
+          },
+          "pfms-item-master"
+        );
+      } catch (commonErr: any) {
+        if (commonErr instanceof DuplicateCommonNameError) {
+          return NextResponse.json({ success: false, error: commonErr.message }, { status: 409 });
+        }
+        throw commonErr;
+      }
       return NextResponse.json({ success: true, itemCode });
     }
 
     if (action === "updateItem") {
-      const { id, itemCode, category, itemName, purchaser } = body;
+      const { id, itemCode, category, itemName, purchaser, commonItemName, gstPercent, hsnCode } = body;
       if (!id) {
         return NextResponse.json({ success: false, error: "Missing id" }, { status: 400 });
       }
@@ -485,8 +668,27 @@ export async function POST(request: Request) {
         .eq("uuid", id);
 
       if (error) throw error;
-      // Category / purchaser live on the item's common (shared by its sibling items).
-      await setItemCommonFields(ltoSupabase, id, { category: category.trim(), purchaser: purchaser?.trim() || null }, "pfms-item-master");
+      // Category / purchaser / common name / GST / HSN live on the item's common (shared by
+      // its sibling items).
+      try {
+        await setItemCommonFields(
+          ltoSupabase,
+          id,
+          {
+            category: category.trim(),
+            purchaser: purchaser?.trim() || null,
+            commonItemName: commonItemName?.trim() || null,
+            gstPercent: gstPercent === "" || gstPercent === undefined || gstPercent === null ? null : Number(gstPercent),
+            hsnCode: hsnCode?.trim() || null,
+          },
+          "pfms-item-master"
+        );
+      } catch (commonErr: any) {
+        if (commonErr instanceof DuplicateCommonNameError) {
+          return NextResponse.json({ success: false, error: commonErr.message }, { status: 409 });
+        }
+        throw commonErr;
+      }
       return NextResponse.json({ success: true });
     }
 

@@ -3,18 +3,21 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import {
-  Menu, X, LogOut, LayoutDashboard
+  Menu, X, LogOut, LayoutDashboard, ChevronRight
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { STAGES, isStageAccessGranted } from "@/lib/constants";
+import { STAGES, MASTER_SUB_STAGES, isStageAccessGranted } from "@/lib/constants";
 import { SIDEBAR_COUNTS_INVALIDATED_EVENT } from "@/lib/sidebar-events";
 
 export default function Sidebar() {
   const [isOpen, setIsOpen] = useState(false);
   const { pageAccess, fullName, role, records, logout } = useAuth();
   const pathname = usePathname();
+  // Auto-expanded whenever a Master sub-page is open (e.g. on a hard refresh landing
+  // directly on /stages/master/items), same as SSS/LTO's Master nav group.
+  const [masterExpanded, setMasterExpanded] = useState(() => pathname?.startsWith("/stages/master") ?? false);
   const [counts, setCounts] = useState<Record<string, number>>({});
   // True while a counts fetch is in flight — lets an invalidation event skip
   // starting a duplicate request if one is already pending.
@@ -95,6 +98,12 @@ export default function Sidebar() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [role, records]);
 
+  // Keep the Master group expanded while any of its sub-pages is active, so navigating
+  // between e.g. Items and Vendors (client-side) never collapses it out from under the user.
+  useEffect(() => {
+    if (pathname?.startsWith("/stages/master")) setMasterExpanded(true);
+  }, [pathname]);
+
   // Event-driven refresh: no interval, no polling, no visibility-triggered
   // auto-refresh. Mutation handlers across the app call
   // invalidateSidebarCounts() once their write is confirmed successful
@@ -161,6 +170,54 @@ export default function Sidebar() {
               const stagePath = `/stages/${stage.slug}`;
               const Icon = stage.icon;
               const count = counts[stage.name] || 0;
+
+              // Master is a collapsible group of sub-stages (same pattern as SSS/LTO's own
+              // Master nav) instead of a single link — see lib/constants.ts MASTER_SUB_STAGES.
+              if (stage.slug === "master") {
+                const masterActive = isActive(stagePath);
+                return (
+                  <div key={stage.num}>
+                    <Button
+                      variant={masterActive && !masterExpanded ? "default" : "ghost"}
+                      className="w-full justify-start text-sm transition-colors duration-200"
+                      onClick={() => setMasterExpanded((v) => !v)}
+                      aria-expanded={masterExpanded}
+                    >
+                      <Icon className="w-5 h-5 mr-3 flex-shrink-0" />
+                      <span className="truncate flex-grow text-left">{stage.name}</span>
+                      <ChevronRight
+                        className={`w-4 h-4 flex-shrink-0 transition-transform duration-200 ${masterExpanded ? "rotate-90" : ""}`}
+                      />
+                    </Button>
+                    {masterExpanded && (
+                      <div className="mt-1 ml-4 space-y-0.5 border-l border-sidebar-border pl-3">
+                        {MASTER_SUB_STAGES.map((sub) => {
+                          const subPath = `${stagePath}/${sub.slug}`;
+                          const subActive = isActive(subPath);
+                          return (
+                            <Link
+                              key={sub.slug}
+                              href={subPath}
+                              onClick={() => setIsOpen(false)}
+                              className={`relative flex items-center gap-2 rounded-md px-3 py-1.5 text-sm transition-colors duration-200 ${
+                                subActive
+                                  ? "bg-accent text-accent-foreground font-medium"
+                                  : "text-sidebar-foreground/80 hover:bg-accent/50 hover:text-accent-foreground"
+                              }`}
+                            >
+                              {subActive && (
+                                <span className="absolute -left-[13px] h-1.5 w-1.5 rounded-full bg-primary" />
+                              )}
+                              <span className="truncate">{sub.name}</span>
+                            </Link>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
               return (
                 <Button
                   key={stage.num}

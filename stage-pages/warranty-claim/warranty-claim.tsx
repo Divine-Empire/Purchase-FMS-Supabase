@@ -16,6 +16,7 @@ import { Loader2, Search, ShieldAlert, ClipboardList, History, AlertCircle } fro
 import { formatDate, parseSheetDate, getFmsTimestamp, formatDateTimeDash, sortByIndentNumber, canViewPurchaserRecord } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -83,6 +84,8 @@ export default function WarrantyClaim() {
     const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
     const [activeTab, setActiveTab] = useState<"pending" | "closurePending" | "history">("pending");
     const [showExpiringOnly, setShowExpiringOnly] = useState(false);
+    const warehouseOptions = useWarehouseOptions();
+    const [locationFilter, setLocationFilter] = useState("All");
 
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [isClosureModalOpen, setIsClosureModalOpen] = useState(false);
@@ -117,6 +120,7 @@ export default function WarrantyClaim() {
             });
             if (searchTerm) params.set("search", searchTerm);
             if (showExpiringOnly) params.set("expiringOnly", "true");
+            if (locationFilter !== "All") params.set("location", locationFilter);
             if (role) params.set("role", role);
             if (recordsAccess) params.set("records", recordsAccess);
 
@@ -134,7 +138,7 @@ export default function WarrantyClaim() {
         }
         setIsPendingLoading(false);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [pendingPage, sortDir, searchTerm, showExpiringOnly, role, recordsAccess]);
+    }, [pendingPage, sortDir, searchTerm, showExpiringOnly, locationFilter, role, recordsAccess]);
 
     // closurePending/history come along on this same call (their source table is small,
     // no need to defer or paginate them) — only Pending is fetched separately/paginated.
@@ -169,25 +173,29 @@ export default function WarrantyClaim() {
         }, debounceMs);
         return () => clearTimeout(timer);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [pendingPage, sortDir, searchTerm, showExpiringOnly, role, recordsAccess]);
+    }, [pendingPage, sortDir, searchTerm, showExpiringOnly, locationFilter, role, recordsAccess]);
 
     // Changing search/expiring resets back to page 0.
     useEffect(() => {
         setPendingPage(0);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [searchTerm, showExpiringOnly, sortDir]);
+    }, [searchTerm, showExpiringOnly, sortDir, locationFilter]);
 
     const applySearch = useCallback((records: any[]) => {
-        if (!searchTerm) return records;
+        let result = records;
+        if (locationFilter !== "All") {
+            result = result.filter((r) => r.data.warehouseLocation === locationFilter);
+        }
+        if (!searchTerm) return result;
         const lower = searchTerm.toLowerCase();
-        return records.filter((r) =>
+        return result.filter((r) =>
             String(r.data.indentNo || "").toLowerCase().includes(lower) ||
             String(r.data.itemName || "").toLowerCase().includes(lower) ||
             String(r.data.vendorName || "").toLowerCase().includes(lower) ||
             String(r.data.serialNo || "").toLowerCase().includes(lower) ||
             String(r.data.invoiceNo || "").toLowerCase().includes(lower)
         );
-    }, [searchTerm]);
+    }, [searchTerm, locationFilter]);
 
     // Purchaser-based record access: only show records this user is allowed to see.
     // Pending is already filtered/searched/sorted/paginated server-side (see
@@ -499,6 +507,21 @@ export default function WarrantyClaim() {
                                     <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
                                     <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
                                     <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
+                                </SelectContent>
+                            </Select>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0">
+                            <span className="text-sm font-semibold text-slate-700">Location:</span>
+                            <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                                    <SelectValue placeholder="All Locations" />
+                                </SelectTrigger>
+                                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                                    <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                                    {warehouseOptions.map((loc) => (
+                                        <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                                    ))}
                                 </SelectContent>
                             </Select>
                         </div>

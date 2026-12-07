@@ -101,6 +101,7 @@ async function fetchRawVendorPaymentData() {
           indent:pfms_indent_generation!inner (
             indentNo,
             itemName,
+            warehouseLocation,
             purchaser,
             negotiation:pfms_negotiation (
               selectedVendorName
@@ -138,6 +139,7 @@ export async function GET(request: NextRequest) {
     const view = searchParams.get("view") === "history" ? "history" : "pending";
     const page = Math.max(0, parseInt(searchParams.get("page") || "0", 10) || 0);
     const search = (searchParams.get("search") || "").toLowerCase().trim();
+    const location = searchParams.get("location") || "All";
     const limit = search ? 200 : 100;
     const role = searchParams.get("role");
     const records = searchParams.get("records");
@@ -203,6 +205,7 @@ export async function GET(request: NextRequest) {
           pendingAmount: pendingAmt,
           paymentStatus: pd.paidAmount > 0 ? "partial" : "pending",
           purchaser: indent.purchaser || null,
+          warehouseLocation: indent.warehouseLocation || "",
         }
       });
     }
@@ -246,6 +249,7 @@ export async function GET(request: NextRequest) {
         proof: log.proof || "",
         date: getLocalTimestamp(log.paymentDate).split("T")[0],
         purchaser: indent.purchaser || null,
+        warehouseLocation: indent.warehouseLocation || "",
       });
     }
 
@@ -260,12 +264,16 @@ export async function GET(request: NextRequest) {
     // view === "history": apply the same search the page used to run client-side over
     // the full list, then page the result server-side (default 100/page, 200 once
     // searched) so at most `limit` rows ever go over the wire.
-    const filteredHistory = search
+    let filteredHistory = search
       ? history.filter((h: any) =>
           String(h.invoiceNo || "").toLowerCase().includes(search) ||
           String(h.vendor || "").toLowerCase().includes(search)
         )
       : history;
+
+    if (location !== "All") {
+      filteredHistory = filteredHistory.filter((h: any) => h.warehouseLocation === location);
+    }
 
     const totalCount = filteredHistory.length;
     const pageStart = page * limit;

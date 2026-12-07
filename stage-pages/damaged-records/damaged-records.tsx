@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { canViewPurchaserRecord } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 
 export default function DamagedRecords() {
   const { role, records: recordsAccess } = useAuth();
@@ -28,6 +29,8 @@ export default function DamagedRecords() {
     vendor: "All",
     item: "All"
   });
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
 
   const fetchData = async () => {
     setLoading(true);
@@ -79,10 +82,11 @@ export default function DamagedRecords() {
 
       const matchVendor = filters.vendor === "All" || row.vendorName === filters.vendor;
       const matchItem = filters.item === "All" || row.itemName === filters.item;
+      const matchLocation = locationFilter === "All" || row.warehouseLocation === locationFilter;
 
-      return matchSearch && matchVendor && matchItem;
+      return matchSearch && matchVendor && matchItem && matchLocation;
     });
-  }, [visibleData, searchTerm, filters]);
+  }, [visibleData, searchTerm, filters, locationFilter]);
 
 
 
@@ -170,6 +174,19 @@ export default function DamagedRecords() {
                 >
                   <option value="All">All Items</option>
                   {uniqueItems.map(i => <option key={i} value={i}>{i}</option>)}
+                </select>
+              </div>
+
+              {/* Location Filter */}
+              <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-full border border-slate-200 shadow-sm transition-all hover:border-red-300 group">
+                <span className="text-[10px] font-bold text-slate-400 uppercase">Location</span>
+                <select
+                  className="bg-transparent border-none text-[11px] font-medium text-slate-700 focus:ring-0 outline-none cursor-pointer min-w-[120px] max-w-[200px]"
+                  value={locationFilter}
+                  onChange={(e) => setLocationFilter(e.target.value)}
+                >
+                  <option value="All">All Locations</option>
+                  {warehouseOptions.map(loc => <option key={loc} value={loc}>{loc}</option>)}
                 </select>
               </div>
 

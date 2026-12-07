@@ -7,6 +7,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn, formatDateTimeDash, canViewPurchaserRecord, parseSheetDate } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import { Badge } from "@/components/ui/badge";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
@@ -85,6 +86,8 @@ export default function PurchaseReturn() {
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
   const [searchTerm, setSearchTerm] = useState("");
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
   const [serialDialogOpen, setSerialDialogOpen] = useState(false);
   const [selectedSerialRecord, setSelectedSerialRecord] = useState<any>(null);
 
@@ -223,6 +226,7 @@ export default function PurchaseReturn() {
 
   const pending = useMemo(() => {
     return visibleSheetRecords.filter((r) => {
+      if (locationFilter !== "All" && r.data.warehouseLocation !== locationFilter) return false;
       const searchLower = searchTerm.toLowerCase();
       if (!searchLower) return true;
       return (
@@ -233,12 +237,13 @@ export default function PurchaseReturn() {
         String(r.data.invoiceNumber || "").toLowerCase().includes(searchLower)
       );
     });
-  }, [visibleSheetRecords, searchTerm]);
+  }, [visibleSheetRecords, searchTerm, locationFilter]);
 
   const completed = useMemo(() => {
     const searchLower = searchTerm.toLowerCase();
-    if (!searchLower) return visiblePartialReturnRecords;
     return visiblePartialReturnRecords.filter((r) => {
+      if (locationFilter !== "All" && r.data.warehouseLocation !== locationFilter) return false;
+      if (!searchLower) return true;
       return (
         r.data.indentNumber?.toLowerCase().includes(searchLower) ||
         r.data.itemName?.toLowerCase().includes(searchLower) ||
@@ -246,7 +251,7 @@ export default function PurchaseReturn() {
         String(r.data.invoiceNumber || "").toLowerCase().includes(searchLower)
       );
     });
-  }, [visiblePartialReturnRecords, searchTerm]);
+  }, [visiblePartialReturnRecords, searchTerm, locationFilter]);
 
   const handleOpenForm = useCallback((recordId: string) => {
     const rec = sheetRecords.find((r) => r.id === recordId);
@@ -464,6 +469,17 @@ export default function PurchaseReturn() {
                   className="pl-9 bg-white border-indigo-100 focus-visible:ring-indigo-500"
                 />
               </div>
+              <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                  <SelectValue placeholder="All Locations" />
+                </SelectTrigger>
+                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                  <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                  {warehouseOptions.map((loc) => (
+                    <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
               <div className="h-8 w-px bg-indigo-100/60 hidden md:block" />
               <div className="flex items-center gap-2">
                 <div className="flex flex-col text-right leading-none hidden md:block">

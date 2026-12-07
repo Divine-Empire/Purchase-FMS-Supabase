@@ -37,6 +37,7 @@ import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import { GodownField } from "@/components/godown-field";
 import BackgroundSyncBanner from "@/components/background-sync-banner";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import MaterialReceivedPending from "./material-received-pending";
 import MaterialReceivedHistory from "./material-received-history";
 
@@ -249,7 +250,8 @@ export default function MaterialReceived() {
     const [itemCodeMap, setItemCodeMap] = useState<Record<string, string>>({});
     const [searchTerm, setSearchTerm] = useState("");
     const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
-    const [warehouseFilter, setWarehouseFilter] = useState("All");
+    const warehouseOptions = useWarehouseOptions();
+    const [locationFilter, setLocationFilter] = useState("All");
     const [godownOptions, setGodownOptions] = useState<string[]>([]);
 
     useEffect(() => {
@@ -804,8 +806,7 @@ export default function MaterialReceived() {
         const records = visibleRecords.filter((r) => {
             if (!r?.data || r.status !== "pending") return false;
 
-            if (warehouseFilter === "NE Warehouse" && r.data.warehouse !== "NE Warehouse") return false;
-            if (warehouseFilter === "Others" && r.data.warehouse === "NE Warehouse") return false;
+            if (locationFilter !== "All" && r.data.warehouse !== locationFilter) return false;
 
             if (!lower) return true;
             return (
@@ -818,15 +819,14 @@ export default function MaterialReceived() {
         });
 
         return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-    }, [visibleRecords, searchTerm, warehouseFilter, indentFilter]);
+    }, [visibleRecords, searchTerm, locationFilter, indentFilter]);
 
     const completed = useMemo(() => {
         const lower = searchTerm.toLowerCase();
         const records = visibleRecords.filter((r) => {
             if (!r?.data || r.status !== "completed") return false;
 
-            if (warehouseFilter === "NE Warehouse" && r.data.warehouse !== "NE Warehouse") return false;
-            if (warehouseFilter === "Others" && r.data.warehouse === "NE Warehouse") return false;
+            if (locationFilter !== "All" && r.data.warehouse !== locationFilter) return false;
 
             if (!lower) return true;
             return (
@@ -839,7 +839,7 @@ export default function MaterialReceived() {
         });
 
         return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-    }, [visibleRecords, searchTerm, warehouseFilter, indentFilter]);
+    }, [visibleRecords, searchTerm, locationFilter, indentFilter]);
 
     const qcField = (
         <div className="space-y-1.5">
@@ -1086,14 +1086,15 @@ export default function MaterialReceived() {
                                 />
                             </div>
 
-                            <Select value={warehouseFilter} onValueChange={setWarehouseFilter}>
+                            <Select value={locationFilter} onValueChange={setLocationFilter}>
                                 <SelectTrigger className="w-[150px] bg-white border-indigo-100 focus:ring-indigo-500">
-                                    <SelectValue placeholder="Select warehouse" />
+                                    <SelectValue placeholder="Location" />
                                 </SelectTrigger>
                                 <SelectContent className="bg-white">
-                                    <SelectItem value="All">All Warehouses</SelectItem>
-                                    <SelectItem value="NE Warehouse">NE Warehouse</SelectItem>
-                                    <SelectItem value="Others">Others</SelectItem>
+                                    <SelectItem value="All">All Locations</SelectItem>
+                                    {warehouseOptions.map((loc) => (
+                                        <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                                    ))}
                                 </SelectContent>
                             </Select>
                         </div>

@@ -74,6 +74,7 @@ export async function GET(request: NextRequest) {
                 indentNo,
                 itemName,
                 purchaser,
+                warehouseLocation,
                 negotiation:pfms_negotiation (
                   selectedVendorName
                 ),
@@ -220,6 +221,7 @@ export async function GET(request: NextRequest) {
             qrLink: s.qrLink
           })),
           purchaser: indent.purchaser || null,
+          warehouseLocation: indent.warehouseLocation || "",
         }
       };
 

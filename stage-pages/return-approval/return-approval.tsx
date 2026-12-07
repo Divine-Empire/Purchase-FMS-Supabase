@@ -12,6 +12,13 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   Table,
   TableBody,
   TableCell,
@@ -28,6 +35,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { getFmsTimestamp, cn, formatDateTimeDash, canViewPurchaserRecord } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import ReturnApprovalPending from "./return-approval-pending";
 import ReturnApprovalHistory from "./return-approval-history";
 
@@ -59,6 +67,8 @@ export default function ReturnApproval() {
   const [open, setOpen] = useState(false);
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
   const [formData, setFormData] = useState({
     liftNumber: "",
     itemName: "",
@@ -111,6 +121,7 @@ export default function ReturnApproval() {
     return visibleRecords
       .filter((r) => r.status === "pending")
       .filter((r) => {
+        if (locationFilter !== "All" && r.data.warehouseLocation !== locationFilter) return false;
         if (!lowerSearch) return true;
         return (
           r.data.indentNumber?.toLowerCase().includes(lowerSearch) ||
@@ -120,13 +131,14 @@ export default function ReturnApproval() {
           String(r.data.invoiceNumber || "").toLowerCase().includes(lowerSearch)
         );
       });
-  }, [visibleRecords, searchTerm]);
+  }, [visibleRecords, searchTerm, locationFilter]);
 
   const completed = useMemo(() => {
     const lowerSearch = searchTerm.toLowerCase();
     return visibleRecords
       .filter((r) => r.status === "completed")
       .filter((r) => {
+        if (locationFilter !== "All" && r.data.warehouseLocation !== locationFilter) return false;
         if (!lowerSearch) return true;
         return (
           r.data.indentNumber?.toLowerCase().includes(lowerSearch) ||
@@ -135,7 +147,7 @@ export default function ReturnApproval() {
           String(r.data.invoiceNumber || "").toLowerCase().includes(lowerSearch)
         );
       });
-  }, [visibleRecords, searchTerm]);
+  }, [visibleRecords, searchTerm, locationFilter]);
 
   const selectedRecords = useMemo(() =>
     pending.filter((r) => selectedRows.has(r.id)),
@@ -345,6 +357,17 @@ export default function ReturnApproval() {
                   className="pl-9 bg-white border-indigo-100 focus-visible:ring-indigo-500"
                 />
               </div>
+              <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                  <SelectValue placeholder="All Locations" />
+                </SelectTrigger>
+                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                  <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                  {warehouseOptions.map((loc) => (
+                    <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
               <Button
                 variant="outline"
                 size="icon"

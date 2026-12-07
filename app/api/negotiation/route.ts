@@ -121,7 +121,8 @@ export async function GET() {
             selectedVendorName: hasNegotiation ? (negotiationData.selectedVendorName || "") : "",
             finalApprovedBy: hasNegotiation ? (negotiationData.finalApprovedBy || "") : "",
             negotiationRemarks: hasNegotiation ? (negotiationData.negotiationRemarks || "") : "",
-            purchaser: row.purchaser || null
+            purchaser: row.purchaser || null,
+            warehouseLocation: row.warehouseLocation || ""
           }
         };
       })

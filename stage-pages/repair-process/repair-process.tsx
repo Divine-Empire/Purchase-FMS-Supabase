@@ -27,6 +27,7 @@ import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import { Badge } from "@/components/ui/badge";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import RepairProcessPending from "./repair-process-pending";
 import RepairProcessHistory from "./repair-process-history";
 
@@ -66,6 +67,8 @@ export default function RepairProcess() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [engineerList, setEngineerList] = useState<string[]>([]);
   const [searchTerm, setSearchTerm] = useState("");
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
 
   const [formData, setFormData] = useState({
     repairDate: "",
@@ -129,6 +132,7 @@ export default function RepairProcess() {
     const searchLower = searchTerm.toLowerCase();
     return visibleRecords.filter((r) => {
       if (r.status !== "pending") return false;
+      if (locationFilter !== "All" && r.data.warehouse !== locationFilter) return false;
       if (!searchLower) return true;
       return (
         r.data.indentNumber?.toLowerCase().includes(searchLower) ||
@@ -137,12 +141,13 @@ export default function RepairProcess() {
         String(r.data.invoiceNumber || "").toLowerCase().includes(searchLower)
       );
     });
-  }, [visibleRecords, searchTerm]);
+  }, [visibleRecords, searchTerm, locationFilter]);
 
   const history = useMemo(() => {
     const searchLower = searchTerm.toLowerCase();
     return visibleRecords.filter((r) => {
       if (r.status !== "completed") return false;
+      if (locationFilter !== "All" && r.data.warehouse !== locationFilter) return false;
       if (!searchLower) return true;
       return (
         r.data.indentNumber?.toLowerCase().includes(searchLower) ||
@@ -151,7 +156,7 @@ export default function RepairProcess() {
         String(r.data.invoiceNumber || "").toLowerCase().includes(searchLower)
       );
     });
-  }, [visibleRecords, searchTerm]);
+  }, [visibleRecords, searchTerm, locationFilter]);
 
   const handleOpenForm = useCallback((recordId: string) => {
     const record = sheetRecords.find((r) => r.id === recordId);
@@ -353,6 +358,17 @@ export default function RepairProcess() {
                 className="pl-9 bg-white border-amber-100 focus-visible:ring-amber-500"
               />
             </div>
+            <Select value={locationFilter} onValueChange={setLocationFilter}>
+              <SelectTrigger className="w-[160px] bg-white border-amber-100 focus:ring-amber-500">
+                <SelectValue placeholder="Location" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="All">All Locations</SelectItem>
+                {warehouseOptions.map((loc) => (
+                  <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             <div className="h-8 w-px bg-amber-100/60 hidden md:block" />
             <div className="flex items-center gap-2">
               <div className="flex flex-col text-right leading-none hidden md:block">

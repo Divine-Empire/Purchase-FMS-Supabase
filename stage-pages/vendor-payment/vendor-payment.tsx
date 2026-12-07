@@ -10,9 +10,11 @@ import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
+  SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import {
   Dialog,
   DialogContent,
@@ -169,6 +171,8 @@ export default function VendorPayment() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
   const [searchTerm, setSearchTerm] = useState("");
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
   const [selectedPendingColumns, setSelectedPendingColumns] = useState<string[]>(ALL_PENDING_KEYS);
 
   const [sortConfig, setSortConfig] = useState<{ key: string, direction: 'asc' | 'desc' } | null>(null);
@@ -218,6 +222,7 @@ export default function VendorPayment() {
         page: String(historyPage),
       });
       if (searchTerm) params.set("search", searchTerm);
+      if (locationFilter !== "All") params.set("location", locationFilter);
       if (role) params.set("role", role);
       if (recordsAccess) params.set("records", recordsAccess);
 
@@ -235,7 +240,7 @@ export default function VendorPayment() {
     }
     setIsHistoryLoading(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyPage, searchTerm, role, recordsAccess]);
+  }, [historyPage, searchTerm, locationFilter, role, recordsAccess]);
 
   // History only loads once the user opens that tab, and again on page/search change
   // while it's active. Search is debounced; the first load on tab-open is immediate.
@@ -248,13 +253,13 @@ export default function VendorPayment() {
     }, debounceMs);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, historyPage, searchTerm]);
+  }, [activeTab, historyPage, searchTerm, locationFilter]);
 
-  // Changing search resets History back to page 0.
+  // Changing search or location resets History back to page 0.
   useEffect(() => {
     setHistoryPage(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchTerm]);
+  }, [searchTerm, locationFilter]);
 
   const searchLower = useMemo(() => searchTerm.toLowerCase(), [searchTerm]);
 
@@ -268,6 +273,7 @@ export default function VendorPayment() {
 
   const filteredRecords = useMemo(() => {
     let result = visibleRecords.filter(r => {
+      if (locationFilter !== "All" && r.data.warehouseLocation !== locationFilter) return false;
       if (!searchLower) return true;
       return (
         String(r.data.invoiceNo || "").toLowerCase().includes(searchLower) ||
@@ -296,7 +302,7 @@ export default function VendorPayment() {
       });
     }
     return result;
-  }, [visibleRecords, searchLower, sortConfig, showOverdueOnly]);
+  }, [visibleRecords, searchLower, sortConfig, showOverdueOnly, locationFilter]);
 
   const filteredHistoryRecords = historyRecords;
 
@@ -492,6 +498,18 @@ export default function VendorPayment() {
                 >
                   <span className="text-sm font-medium">Due Records</span>
                 </Button>
+
+                <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                  <SelectTrigger className="h-10 w-40 rounded-xl border-slate-200 bg-white hover:bg-slate-50">
+                    <SelectValue placeholder="All Locations" />
+                  </SelectTrigger>
+                  <SelectContent className="bg-white">
+                    <SelectItem value="All">All Locations</SelectItem>
+                    {warehouseOptions.map((loc) => (
+                      <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
 
                 <Select value="" onValueChange={() => { }}>
                   <SelectTrigger className="h-10 w-32 rounded-xl border-slate-200 bg-white hover:bg-slate-50">

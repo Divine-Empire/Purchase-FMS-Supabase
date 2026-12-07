@@ -9,6 +9,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { LayoutGrid, Search, PlusCircle, ClipboardList, History as HistoryIcon, Loader2 } from "lucide-react";
 import { parseSheetDate, cn, sortByIndentNumber, canViewPurchaserRecord } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import {
   Select,
   SelectContent,
@@ -29,6 +30,8 @@ export default function Stage1() {
   const [searchTerm, setSearchTerm] = useState("");
   const [openCreateModal, setOpenCreateModal] = useState(false);
   const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
 
   const fetchData = async () => {
     setIsLoading(true);
@@ -69,21 +72,26 @@ export default function Stage1() {
     [sheetRecords, recordsAccess, role]
   );
 
+  const matchesLocation = (r: any) =>
+    locationFilter === "All" || r.data.warehouseLocation === locationFilter;
+
   const pending = useMemo(() => {
     const records = visibleRecords
       .filter((r) => r.status === "pending")
-      .filter(matchesSearch);
+      .filter(matchesSearch)
+      .filter(matchesLocation);
 
     return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [visibleRecords, searchTerm, indentFilter]);
+  }, [visibleRecords, searchTerm, indentFilter, locationFilter]);
 
   const history = useMemo(() => {
     const records = visibleRecords
       .filter((r) => r.status === "completed")
-      .filter(matchesSearch);
+      .filter(matchesSearch)
+      .filter(matchesLocation);
 
     return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [visibleRecords, searchTerm, indentFilter]);
+  }, [visibleRecords, searchTerm, indentFilter, locationFilter]);
 
   return (
     <div className="p-6 h-[calc(100vh-2rem)] flex flex-col overflow-hidden">
@@ -181,6 +189,21 @@ export default function Stage1() {
                   <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
                   <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
                   <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="text-sm font-semibold text-slate-700">Location:</span>
+              <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                  <SelectValue placeholder="All Locations" />
+                </SelectTrigger>
+                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                  <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                  {warehouseOptions.map((loc) => (
+                    <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>

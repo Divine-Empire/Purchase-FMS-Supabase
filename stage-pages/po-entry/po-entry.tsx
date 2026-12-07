@@ -32,6 +32,7 @@ import { formatDate, parseSheetDate, getFmsTimestamp, cn, sortByIndentNumber } f
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import BackgroundSyncBanner from "@/components/background-sync-banner";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import PoEntryPending from "./po-entry-pending";
 import PoEntryHistory from "./po-entry-history";
 
@@ -105,6 +106,8 @@ export default function Stage5() {
 
   const [searchTerm, setSearchTerm] = useState("");
   const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
 
   const fetchData = async () => {
     setIsLoading(true);
@@ -143,6 +146,7 @@ export default function Stage5() {
         sort: indentFilter === "decreasing" ? "desc" : "asc",
       });
       if (searchTerm) params.set("search", searchTerm);
+      if (locationFilter !== "All") params.set("location", locationFilter);
       if (role) params.set("role", role);
       if (recordsAccess) params.set("records", recordsAccess);
 
@@ -161,7 +165,7 @@ export default function Stage5() {
     }
     setIsHistoryLoading(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyPage, searchTerm, indentFilter, role, recordsAccess]);
+  }, [historyPage, searchTerm, indentFilter, locationFilter, role, recordsAccess]);
 
   useEffect(() => {
     if (activeTab !== "history") return;
@@ -172,12 +176,12 @@ export default function Stage5() {
     }, debounceMs);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, historyPage, searchTerm, indentFilter]);
+  }, [activeTab, historyPage, searchTerm, indentFilter, locationFilter]);
 
   useEffect(() => {
     setHistoryPage(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchTerm, indentFilter]);
+  }, [searchTerm, indentFilter, locationFilter]);
 
   // ---- Admin: edit every indent under a completed record's PO Number ----
   const handleOpenEditHistory = async (record: any) => {
@@ -273,22 +277,24 @@ export default function Stage5() {
   // purchaser-visibility), so search/sort filtering here stays client-side — only
   // History needs server-side filtering/sorting + pagination.
   const pending = useMemo(() => {
-    const records = pendingRaw.filter((r) => {
-      const searchLower = searchTerm.toLowerCase();
-      const selectedId = String(r.data.selectedVendor || "1");
-      const idx = parseInt(selectedId.toLowerCase().replace("vendor", "").trim(), 10) || 1;
-      const vName = r.data[`vendor${idx}Name`] || "";
+    const records = pendingRaw
+      .filter((r) => locationFilter === "All" || r.data.warehouseLocation === locationFilter)
+      .filter((r) => {
+        const searchLower = searchTerm.toLowerCase();
+        const selectedId = String(r.data.selectedVendor || "1");
+        const idx = parseInt(selectedId.toLowerCase().replace("vendor", "").trim(), 10) || 1;
+        const vName = r.data[`vendor${idx}Name`] || "";
 
-      return (
-        r.data.indentNumber?.toLowerCase().includes(searchLower) ||
-        r.data.itemName?.toLowerCase().includes(searchLower) ||
-        vName.toLowerCase().includes(searchLower) ||
-        String(r.data.poNumber || "").toLowerCase().includes(searchLower)
-      );
-    });
+        return (
+          r.data.indentNumber?.toLowerCase().includes(searchLower) ||
+          r.data.itemName?.toLowerCase().includes(searchLower) ||
+          vName.toLowerCase().includes(searchLower) ||
+          String(r.data.poNumber || "").toLowerCase().includes(searchLower)
+        );
+      });
 
     return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [pendingRaw, searchTerm, indentFilter]);
+  }, [pendingRaw, searchTerm, indentFilter, locationFilter]);
 
   // historyRecords/poTotalMap are already filtered/searched/sorted/paginated
   // server-side (see fetchHistory above) — used as-is, no client-side re-filtering.
@@ -634,6 +640,21 @@ export default function Stage5() {
                   <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
                   <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
                   <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="text-sm font-semibold text-slate-700">Location:</span>
+              <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                  <SelectValue placeholder="All Locations" />
+                </SelectTrigger>
+                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                  <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                  {warehouseOptions.map((loc) => (
+                    <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>

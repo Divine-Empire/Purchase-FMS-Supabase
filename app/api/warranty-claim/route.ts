@@ -19,6 +19,7 @@ export async function GET(request: NextRequest) {
     const page = Math.max(0, parseInt(searchParams.get("page") || "0", 10) || 0);
     const search = (searchParams.get("search") || "").toLowerCase().trim();
     const expiringOnly = searchParams.get("expiringOnly") === "true";
+    const locationFilter = searchParams.get("location") || "All";
     const sortDir = searchParams.get("sort") === "desc" ? "desc" : "asc";
     const hasPendingFilter = !!search || expiringOnly;
     const limit = hasPendingFilter ? 200 : 100;
@@ -44,6 +45,7 @@ export async function GET(request: NextRequest) {
               indentNo,
               itemName,
               purchaser,
+              warehouseLocation,
               negotiation:pfms_negotiation (
                 selectedVendorName
               )
@@ -96,6 +98,7 @@ export async function GET(request: NextRequest) {
           planned: s.plannedWarrantyClaim || "",
           actual: null,
           purchaser: indent.purchaser || null,
+          warehouseLocation: indent.warehouseLocation || "",
         };
 
         if (!canViewPurchaserRecord(data.purchaser, records, role)) continue;
@@ -117,6 +120,7 @@ export async function GET(request: NextRequest) {
             indent:pfms_indent_generation!inner (
               itemName,
               purchaser,
+              warehouseLocation,
               negotiation:pfms_negotiation (
                 selectedVendorName
               )
@@ -167,6 +171,7 @@ export async function GET(request: NextRequest) {
         planned: claim.plannedClosure || "",
         actual: claim.closureDate || "",
         purchaser: indent.purchaser || null,
+        warehouseLocation: indent.warehouseLocation || "",
       };
 
       const mappedRecord = {
@@ -194,6 +199,9 @@ export async function GET(request: NextRequest) {
     // `limit`-sized slice (default 100, 200 once search/expiring is applied) is ever
     // built into full row objects and sent over the wire.
     let filteredPending = pending.filter((row: any) => !cancelledNos.has(row.data.indentNo));
+    if (locationFilter !== "All") {
+      filteredPending = filteredPending.filter((r: any) => r.data.warehouseLocation === locationFilter);
+    }
     if (search) {
       filteredPending = filteredPending.filter((r: any) =>
         String(r.data.indentNo || "").toLowerCase().includes(search) ||

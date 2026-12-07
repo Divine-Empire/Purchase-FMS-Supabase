@@ -42,7 +42,8 @@ async function fetchRawFreightPaymentData() {
             contactNo,
             advanceAmount,
             indent:pfms_indent_generation (
-              purchaser
+              purchaser,
+              warehouseLocation
             ),
             materialReceived:"pfms_material-received" (
               invoiceNumber,
@@ -81,7 +82,8 @@ async function fetchRawFreightPaymentData() {
           lrNo,
           transporterName,
           indent:pfms_indent_generation (
-            purchaser
+            purchaser,
+            warehouseLocation
           )
         )
       )
@@ -102,6 +104,7 @@ export async function GET(request: NextRequest) {
     const view = searchParams.get("view") === "history" ? "history" : "pending";
     const page = Math.max(0, parseInt(searchParams.get("page") || "0", 10) || 0);
     const search = (searchParams.get("search") || "").toLowerCase().trim();
+    const locationFilter = searchParams.get("location") || "All";
     const limit = search ? 200 : 100;
     const role = searchParams.get("role");
     const records = searchParams.get("records");
@@ -135,6 +138,7 @@ export async function GET(request: NextRequest) {
       const indent = Array.isArray(lift.indent) ? (lift.indent[0] || {}) : (lift.indent || {});
 
       if (!canViewPurchaserRecord(indent.purchaser, records, role)) continue;
+      if (locationFilter !== "All" && (indent.warehouseLocation || "") !== locationFilter) continue;
 
       pending.push({
         id: pd.liftNo,
@@ -157,6 +161,7 @@ export async function GET(request: NextRequest) {
           freightVal: pd.totalAmount,
           advanceVal: lift.advanceAmount || 0,
           purchaser: indent.purchaser || null,
+          warehouseLocation: indent.warehouseLocation || "",
         }
       });
     }
@@ -170,6 +175,7 @@ export async function GET(request: NextRequest) {
       const indent = Array.isArray(lift.indent) ? (lift.indent[0] || {}) : (lift.indent || {});
 
       if (!canViewPurchaserRecord(indent.purchaser, records, role)) continue;
+      if (locationFilter !== "All" && (indent.warehouseLocation || "") !== locationFilter) continue;
 
       if (view === "pending") {
         historyCount++;
@@ -188,6 +194,7 @@ export async function GET(request: NextRequest) {
         mode: log.paymentMode || "-",
         proof: log.proof || "",
         purchaser: indent.purchaser || null,
+        warehouseLocation: indent.warehouseLocation || "",
       });
     }
 

@@ -29,3 +29,4 @@ next-env.d.ts
 
 Backend.js
 .claude/settings.local.json
+/graphify-out

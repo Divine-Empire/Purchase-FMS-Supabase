@@ -70,6 +70,7 @@ import { toast } from "sonner";
 import { cn, parseSheetDate, getFmsTimestamp, sortByIndentNumber, canViewPurchaserRecord } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import IndentApprovalPending from "./indent-approval-pending";
 import IndentApprovalHistory from "./indent-approval-history";
 
@@ -393,6 +394,10 @@ export default function Stage2() {
   const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
   const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
   const [statusFilter, setStatusFilter] = useState<"all" | "approved" | "rejected">("all");
+  // Location (warehouse) filter for the filter bar below — distinct from `warehouseOptions`
+  // above, which backs the Edit History modal's Warehouse Location field.
+  const locationFilterOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [approvalForm, setApprovalForm] = useState({
     status: "",
@@ -445,6 +450,9 @@ export default function Stage2() {
     [sheetRecords, recordsAccess, role]
   );
 
+  const matchesLocation = (r: any) =>
+    locationFilter === "All" || r.data.warehouseLocation === locationFilter;
+
   const pending = useMemo(() => {
     const records = visibleRecords
       .filter((r) => r.status === "pending")
@@ -456,10 +464,11 @@ export default function Stage2() {
           r.data.quantity?.toString().toLowerCase().includes(searchLower) ||
           r.data.vendorType?.toLowerCase().includes(searchLower)
         );
-      });
+      })
+      .filter(matchesLocation);
 
     return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [visibleRecords, searchTerm, indentFilter]);
+  }, [visibleRecords, searchTerm, indentFilter, locationFilter]);
 
   const history = useMemo(() => {
     let records = visibleRecords
@@ -473,14 +482,15 @@ export default function Stage2() {
           r.data.quantity?.toString().toLowerCase().includes(searchLower) ||
           r.data.vendorType?.toLowerCase().includes(searchLower)
         );
-      });
+      })
+      .filter(matchesLocation);
 
     if (statusFilter !== "all") {
       records = records.filter((r) => r.data.status?.toLowerCase() === statusFilter);
     }
 
     return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [visibleRecords, searchTerm, indentFilter, statusFilter]);
+  }, [visibleRecords, searchTerm, indentFilter, statusFilter, locationFilter]);
 
   const [selectedColumns, setSelectedColumns] = useState<string[]>(
     columns.map((c) => c.key)
@@ -772,6 +782,21 @@ export default function Stage2() {
                   <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
                   <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
                   <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="text-sm font-semibold text-slate-700">Location:</span>
+              <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                  <SelectValue placeholder="All Locations" />
+                </SelectTrigger>
+                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                  <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                  {locationFilterOptions.map((loc) => (
+                    <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>

@@ -24,6 +24,7 @@ import { toast } from "sonner";
 import { cn, formatDate, parseSheetDate, getFmsTimestamp, formatDateTimeDash, sortByIndentNumber, canViewPurchaserRecord } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import { Label } from "@/components/ui/label";
 import {
     Command,
@@ -431,6 +432,8 @@ export default function SerialGeneration() {
     const [searchTerm, setSearchTerm] = useState("");
     const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
     const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
+    const warehouseOptions = useWarehouseOptions();
+    const [locationFilter, setLocationFilter] = useState("All");
 
     const [open, setOpen] = useState(false);
     const [selectedRecords, setSelectedRecords] = useState<any[]>([]);
@@ -504,16 +507,20 @@ export default function SerialGeneration() {
     useEffect(() => { fetchData(); }, [fetchData]);
 
     const applySearch = useCallback((records: any[]) => {
-        if (!searchTerm) return records;
+        let result = records;
+        if (locationFilter !== "All") {
+            result = result.filter((r) => r.data.warehouseLocation === locationFilter);
+        }
+        if (!searchTerm) return result;
         const lower = searchTerm.toLowerCase();
-        return records.filter((r) =>
+        return result.filter((r) =>
             r.data.indentNo?.toLowerCase().includes(lower) ||
             r.data.itemName?.toLowerCase().includes(lower) ||
             r.data.vendorName?.toLowerCase().includes(lower) ||
             String(r.data.poNumber || "").toLowerCase().includes(lower) ||
             String(r.data.invoiceNo || "").toLowerCase().includes(lower)
         );
-    }, [searchTerm]);
+    }, [searchTerm, locationFilter]);
 
     // Purchaser-based record access: only show records this user is allowed to see.
     const visiblePendingRecords = useMemo(
@@ -1381,6 +1388,21 @@ export default function SerialGeneration() {
                                     <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
                                     <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
                                     <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
+                                </SelectContent>
+                            </Select>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0">
+                            <span className="text-sm font-semibold text-slate-700">Location:</span>
+                            <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                                    <SelectValue placeholder="All Locations" />
+                                </SelectTrigger>
+                                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                                    <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                                    {warehouseOptions.map((loc) => (
+                                        <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                                    ))}
                                 </SelectContent>
                             </Select>
                         </div>

@@ -16,13 +16,15 @@ export async function GET() {
     // pfms_order-cancellation and pfms_indent_generation, so fetch separately).
     const indentNos = Array.from(new Set((cancellations || []).map((c: any) => c.indentNo).filter(Boolean)));
     const purchaserMap: Record<string, string | null> = {};
+    const warehouseLocationMap: Record<string, string> = {};
     if (indentNos.length > 0) {
       const { data: indentRows } = await supabase
         .from("pfms_indent_generation")
-        .select("indentNo, purchaser")
+        .select("indentNo, purchaser, warehouseLocation")
         .in("indentNo", indentNos);
       for (const row of indentRows || []) {
         purchaserMap[row.indentNo] = row.purchaser || null;
+        warehouseLocationMap[row.indentNo] = row.warehouseLocation || "";
       }
     }
 
@@ -36,7 +38,8 @@ export async function GET() {
       cancelStage: row.cancelStage,
       cancelReason: row.cancelReason,
       qty: row.qty,
-      purchaser: purchaserMap[row.indentNo] || null
+      purchaser: purchaserMap[row.indentNo] || null,
+      warehouseLocation: warehouseLocationMap[row.indentNo] || ""
     }));
 
     return NextResponse.json({ success: true, data: mappedData });

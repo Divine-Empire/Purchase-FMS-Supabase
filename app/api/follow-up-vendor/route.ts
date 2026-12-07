@@ -211,6 +211,7 @@ async function fetchRawFollowUpVendorData() {
             indent:pfms_indent_generation!inner (
               itemName,
               purchaser,
+              warehouseLocation,
               negotiation:pfms_negotiation (
                 selectedVendorName
               ),
@@ -261,6 +262,7 @@ async function fetchRawFollowUpVendorData() {
           paymentStatus: l.paymentStatus || "",
           biltyCopy: l.biltyCopy || "",
           purchaser: indent.purchaser || null,
+          warehouseLocation: indent.warehouseLocation || "",
         };
       });
 

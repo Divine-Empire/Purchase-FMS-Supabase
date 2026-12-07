@@ -17,6 +17,7 @@ import { toast } from "sonner"
 import { cn, canViewPurchaserRecord } from "@/lib/utils"
 import { useAuth } from "@/lib/auth-context"
 import { invalidateSidebarCounts } from "@/lib/sidebar-events"
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options"
 
 const ItemCombobox = ({
   value,
@@ -110,6 +111,8 @@ export default function OrderCancelPage() {
   const SHEET_NAME = "Order-Cancel"
 
   const [searchTerm, setSearchTerm] = useState("")
+  const warehouseOptions = useWarehouseOptions()
+  const [locationFilter, setLocationFilter] = useState("All")
 
   // Helper function to parse Google Sheets date format and display as YYYY-MM-DD HH:MM:SS
   const parseGoogleSheetsDate = (dateString: any) => {
@@ -217,9 +220,11 @@ export default function OrderCancelPage() {
 
   // Filter orders based on search term
   const filteredCancelledOrders = useMemo(() => {
-    if (!searchTerm) return visibleCancelledOrders
-
     return visibleCancelledOrders.filter((order) => {
+      const matchLocation = locationFilter === "All" || order.warehouseLocation === locationFilter
+      if (!matchLocation) return false
+      if (!searchTerm) return true
+
       return (
         (order.indentNo || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
         (order.liftNo || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -230,7 +235,7 @@ export default function OrderCancelPage() {
         (order.qty || "").toString().toLowerCase().includes(searchTerm.toLowerCase())
       )
     })
-  }, [visibleCancelledOrders, searchTerm])
+  }, [visibleCancelledOrders, searchTerm, locationFilter])
 
   const handleSearch = async () => {
     if (!searchQuery.trim()) {
@@ -433,9 +438,25 @@ export default function OrderCancelPage() {
                 Cancellation Logs
               </CardTitle>
             </div>
-            <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200 px-2 py-0.5 text-[10px] font-bold whitespace-nowrap">
-              {filteredCancelledOrders.length} RECORDS FOUND
-            </Badge>
+            <div className="flex items-center gap-4">
+              <div className="flex items-center gap-2">
+                <Label className="text-[10px] font-bold text-slate-400 uppercase">Location</Label>
+                <Select value={locationFilter} onValueChange={setLocationFilter}>
+                  <SelectTrigger className="bg-white border-slate-200 h-8 text-xs w-[160px]">
+                    <SelectValue placeholder="All Locations" />
+                  </SelectTrigger>
+                  <SelectContent className="bg-white border shadow-md">
+                    <SelectItem value="All">All Locations</SelectItem>
+                    {warehouseOptions.map((loc) => (
+                      <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200 px-2 py-0.5 text-[10px] font-bold whitespace-nowrap">
+                {filteredCancelledOrders.length} RECORDS FOUND
+              </Badge>
+            </div>
           </div>
         </CardHeader>
         <CardContent className="p-0">

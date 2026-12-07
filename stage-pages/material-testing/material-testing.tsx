@@ -11,6 +11,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import {
   Select,
   SelectContent,
@@ -159,6 +160,8 @@ export default function MaterialTesting() {
   const [rejectTypeList, setRejectTypeList] = useState<string[]>([]);
   const [partialQCRecords, setPartialQCRecords] = useState<any[]>([]);
   const [searchTerm, setSearchTerm] = useState("");
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
   const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
   const [selectedHistoryRecord, setSelectedHistoryRecord] = useState<any>(null);
 
@@ -283,6 +286,7 @@ export default function MaterialTesting() {
   const pending = useMemo(() => {
     const searchLower = searchTerm.toLowerCase();
     return pendingRaw.filter((r) => {
+      if (locationFilter !== "All" && r.data.warehouse !== locationFilter) return false;
       if (!searchLower) return true;
       return (
         r.data.indentNumber?.toLowerCase().includes(searchLower) ||
@@ -292,11 +296,17 @@ export default function MaterialTesting() {
         String(r.data.invoiceNumber || "").toLowerCase().includes(searchLower)
       );
     });
-  }, [pendingRaw, searchTerm]);
+  }, [pendingRaw, searchTerm, locationFilter]);
 
   const hasHistoryFilter = !!searchTerm;
   const historyLimit = hasHistoryFilter ? HISTORY_FILTERED_LIMIT : HISTORY_DEFAULT_LIMIT;
-  const history = historyRecords;
+  const history = useMemo(
+    () =>
+      locationFilter === "All"
+        ? historyRecords
+        : historyRecords.filter((r) => r.data?.warehouse === locationFilter),
+    [historyRecords, locationFilter]
+  );
 
   const fetchSerialsForRecord = useCallback(async (indentNumber: string, liftNo: string) => {
     setIsSerialsLoading(true);
@@ -621,6 +631,17 @@ export default function MaterialTesting() {
                 className="pl-9 bg-white border-indigo-100 focus-visible:ring-indigo-500"
               />
             </div>
+            <Select value={locationFilter} onValueChange={setLocationFilter}>
+              <SelectTrigger className="bg-white border-slate-200 rounded-lg shadow-sm h-10 w-[160px]">
+                <SelectValue placeholder="Location" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="All">All Locations</SelectItem>
+                {warehouseOptions.map((loc) => (
+                  <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             <div className="h-8 w-px bg-indigo-100/60 hidden md:block" />
             <div className="flex items-center gap-2">
               <div className="flex flex-col text-right leading-none hidden md:block">

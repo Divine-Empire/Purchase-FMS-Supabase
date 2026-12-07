@@ -315,6 +315,14 @@ export async function GET(request: Request) {
       return NextResponse.json({ success: true, data: { categories } });
     }
 
+    // Lightweight, cacheable option list for the "Location" filter every stage page's
+    // filter bar uses (filters indents by pfms_indent_generation.warehouseLocation) — just
+    // the "Wharehouse" dropdown category, not the full combined payload below.
+    if (section === "warehouses") {
+      const warehouseOptions = await fetchDropdownCategoryOptions("Wharehouse");
+      return NextResponse.json({ success: true, data: { warehouseOptions } });
+    }
+
     if (section === "vendors") {
       const vendorRows = await fetchAllRows("pfms_vendor-master", 'id, "Vendor Code", "Vendor List"');
       const vendors = (vendorRows || []).map((r: any) => ({

@@ -73,6 +73,7 @@ export async function GET(request: NextRequest) {
     const view = searchParams.get("view") === "history" ? "history" : "pending";
     const page = Math.max(0, parseInt(searchParams.get("page") || "0", 10) || 0);
     const search = (searchParams.get("search") || "").toLowerCase().trim();
+    const locationFilter = searchParams.get("location") || "All";
     const sortDir = searchParams.get("sort") === "desc" ? "desc" : "asc";
     const limit = search ? 200 : 100;
     const role = searchParams.get("role");
@@ -219,7 +220,8 @@ export async function GET(request: NextRequest) {
             pkgGST: hasPOEntry ? (poData.pkgGST || "") : "",
             estimatedFollowUpVendor: hasPOEntry ? (poData.estimatedFollowUpVendor || null) : null,
             remarksFollowUpVendor: hasPOEntry ? (poData.remarksFollowUpVendor || "") : "",
-            purchaser: row.purchaser || null
+            purchaser: row.purchaser || null,
+            warehouseLocation: row.warehouseLocation || ""
           }
         };
       })
@@ -253,6 +255,9 @@ export async function GET(request: NextRequest) {
     }
 
     let filteredHistory = completedAll;
+    if (locationFilter !== "All") {
+      filteredHistory = filteredHistory.filter((r: any) => r.data.warehouseLocation === locationFilter);
+    }
     if (search) {
       filteredHistory = filteredHistory.filter((r: any) => {
         const selectedId = String(r.data.selectedVendor || "1");

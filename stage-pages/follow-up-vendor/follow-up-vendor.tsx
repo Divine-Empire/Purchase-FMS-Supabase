@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { useWorkflow } from "@/lib/workflow-context";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import {
   Dialog,
   DialogContent,
@@ -351,6 +352,8 @@ export default function Stage6() {
 
   const [searchTerm, setSearchTerm] = useState("");
   const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
 
   // Purchaser-based record access: only show records this user is allowed to see.
   const visibleRecords = useMemo(
@@ -366,6 +369,7 @@ export default function Stage6() {
     const records = visibleRecords
       .filter((r) => r.status === "pending")
       .filter((r) => {
+        if (locationFilter !== "All" && r.data.warehouseLocation !== locationFilter) return false;
         const searchLower = searchTerm.toLowerCase();
         const vName = r.data.finalVendorName;
 
@@ -378,12 +382,13 @@ export default function Stage6() {
       });
 
     return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [visibleRecords, searchTerm, indentFilter]);
+  }, [visibleRecords, searchTerm, indentFilter, locationFilter]);
 
   const completed = useMemo(() => {
     const records = visibleRecords
       .filter((r) => r.status === "completed")
       .filter((r) => {
+        if (locationFilter !== "All" && r.data.warehouseLocation !== locationFilter) return false;
         const searchLower = searchTerm.toLowerCase();
         if (!searchLower) return true;
         const vName = r.data.finalVendorName;
@@ -396,10 +401,11 @@ export default function Stage6() {
       });
 
     return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [visibleRecords, searchTerm, indentFilter]);
+  }, [visibleRecords, searchTerm, indentFilter, locationFilter]);
 
   const filteredHistoryData = useMemo(() => {
     return visibleReceivingAccountsData.filter((row) => {
+      if (locationFilter !== "All" && row.warehouseLocation !== locationFilter) return false;
       const searchLower = searchTerm.toLowerCase();
       if (!searchLower) return true;
       return (
@@ -410,7 +416,7 @@ export default function Stage6() {
         row.liftNo?.toLowerCase().includes(searchLower)
       );
     });
-  }, [visibleReceivingAccountsData, searchTerm]);
+  }, [visibleReceivingAccountsData, searchTerm, locationFilter]);
 
   const getVendorData = (record: any) => {
     const selectedId = String(record.data.selectedVendor || "vendor1");
@@ -1074,6 +1080,18 @@ export default function Stage6() {
                   <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
                   <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
                   <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
+                </SelectContent>
+              </Select>
+              <span className="text-sm font-semibold text-slate-700">Location:</span>
+              <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                  <SelectValue placeholder="All Locations" />
+                </SelectTrigger>
+                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                  <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                  {warehouseOptions.map((loc) => (
+                    <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>

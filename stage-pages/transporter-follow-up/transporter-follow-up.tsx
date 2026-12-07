@@ -27,6 +27,7 @@ import { ClipboardList, History as HistoryIcon } from "lucide-react";
 import { getFmsTimestamp, cn, sortByIndentNumber, canViewPurchaserRecord } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import TransporterFollowUpPending from "./transporter-follow-up-pending";
 import TransporterFollowUpHistory from "./transporter-follow-up-history";
 
@@ -68,6 +69,8 @@ export default function TransporterFollowUp() {
     // Sorting State
     const [sortConfig, setSortConfig] = useState<{ key: string; direction: "asc" | "desc" } | null>(null);
     const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
+    const warehouseOptions = useWarehouseOptions();
+    const [locationFilter, setLocationFilter] = useState("All");
 
     // Selection State
     const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
@@ -116,6 +119,7 @@ export default function TransporterFollowUp() {
         const searchLower = searchTerm.toLowerCase();
         const pendingItems = visibleRecords
             .filter(r => r.status === "pending")
+            .filter((r) => locationFilter === "All" || r.data.warehouseLocation === locationFilter)
             .filter((r) => {
                 return (
                     r.data.indentNumber?.toLowerCase().includes(searchLower) ||
@@ -153,12 +157,13 @@ export default function TransporterFollowUp() {
             if (aValue > bValue) return sortConfig.direction === "asc" ? 1 : -1;
             return 0;
         });
-    }, [visibleRecords, sortConfig, searchTerm, indentFilter]);
+    }, [visibleRecords, sortConfig, searchTerm, indentFilter, locationFilter]);
 
     const completed = useMemo(() => {
         const searchLower = searchTerm.toLowerCase();
         const items = visibleRecords.filter(r => {
             if (r.status !== "history") return false;
+            if (locationFilter !== "All" && r.data.warehouseLocation !== locationFilter) return false;
             return (
                 r.data.indentNumber?.toLowerCase().includes(searchLower) ||
                 r.data.itemName?.toLowerCase().includes(searchLower) ||
@@ -172,7 +177,7 @@ export default function TransporterFollowUp() {
         });
 
         return sortByIndentNumber(items, indentFilter === "decreasing" ? "desc" : "asc");
-    }, [visibleRecords, searchTerm, indentFilter]);
+    }, [visibleRecords, searchTerm, indentFilter, locationFilter]);
     const pending = sortedPending;
 
     const pendingColumns = [
@@ -523,6 +528,21 @@ export default function TransporterFollowUp() {
                                         <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
                                         <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
                                         <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
+                                    </SelectContent>
+                                </Select>
+                            </div>
+
+                            <div className="flex items-center gap-3 shrink-0">
+                                <span className="text-sm font-semibold text-slate-700">Location:</span>
+                                <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                                    <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                                        <SelectValue placeholder="All Locations" />
+                                    </SelectTrigger>
+                                    <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                                        <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                                        {warehouseOptions.map((loc) => (
+                                            <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                                        ))}
                                     </SelectContent>
                                 </Select>
                             </div>

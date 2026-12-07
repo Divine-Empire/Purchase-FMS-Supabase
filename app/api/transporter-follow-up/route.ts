@@ -47,6 +47,7 @@ async function fetchTransporterFollowUpData() {
                 indentNo,
                 itemName,
                 purchaser,
+                warehouseLocation,
                 negotiation:pfms_negotiation (
                   selectedVendorName
                 ),
@@ -112,6 +113,7 @@ async function fetchTransporterFollowUpData() {
             lrNo: lift.lrNo || "",
             lrCopy: lift.biltyCopy || "",
             purchaser: indent.purchaser || null,
+            warehouseLocation: indent.warehouseLocation || "",
           }
         };
       })

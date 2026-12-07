@@ -20,6 +20,7 @@ export async function GET() {
             indentNo,
             itemName,
             purchaser,
+            warehouseLocation,
             poEntry:pfms_po-entry (
               poNumber
             ),
@@ -56,6 +57,7 @@ export async function GET() {
         reason: matRecd.damageReason || "-",
         image: matRecd.damageImage || "",
         purchaser: indent.purchaser || null,
+        warehouseLocation: indent.warehouseLocation || "",
       };
     });
 

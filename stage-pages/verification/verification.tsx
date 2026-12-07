@@ -32,6 +32,7 @@ import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import VerificationPending from "./verification-pending";
 import VerificationHistory from "./verification-history";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 
 const pendingColumns = [
   { key: "indentNumber", label: "Indent No." },
@@ -93,7 +94,8 @@ export default function Verification() {
   const [open, setOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
   const [searchTerm, setSearchTerm] = useState("");
-  const [warehouseFilter, setWarehouseFilter] = useState("All");
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
   const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
   const [bulkError, setBulkError] = useState<string | null>(null);
 
@@ -151,7 +153,6 @@ export default function Verification() {
         page: String(historyPage),
       });
       if (searchTerm) params.set("search", searchTerm);
-      if (warehouseFilter !== "All") params.set("warehouse", warehouseFilter);
       if (role) params.set("role", role);
       if (recordsAccess) params.set("records", recordsAccess);
 
@@ -169,7 +170,7 @@ export default function Verification() {
     }
     setIsHistoryLoading(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyPage, searchTerm, warehouseFilter, role, recordsAccess]);
+  }, [historyPage, searchTerm, locationFilter, role, recordsAccess]);
 
   useEffect(() => {
     fetchData();
@@ -186,28 +187,21 @@ export default function Verification() {
     }, debounceMs);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, historyPage, searchTerm, warehouseFilter]);
+  }, [activeTab, historyPage, searchTerm, locationFilter]);
 
   useEffect(() => {
     setHistoryPage(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchTerm, warehouseFilter]);
+  }, [searchTerm, locationFilter]);
 
   // Pending is a small, always-fully-loaded dataset (server already applies
-  // purchaser-visibility), so search/warehouse filtering here stays client-side —
-  // only History needs server-side filtering + pagination.
+  // purchaser-visibility), so search/location filtering here stays client-side —
+  // History is server-paginated, so the location filter is applied to the
+  // fetched page of records below instead.
   const pending = useMemo(
     () =>
       pendingRaw.filter((r) => {
-        if (
-          warehouseFilter === "NE Warehouse" &&
-          r.data.warehouse !== "NE Warehouse"
-        )
-          return false;
-        if (
-          warehouseFilter === "Others" &&
-          r.data.warehouse === "NE Warehouse"
-        )
+        if (locationFilter !== "All" && r.data.warehouse !== locationFilter)
           return false;
 
         const searchLower = searchTerm.toLowerCase();
@@ -221,12 +215,18 @@ export default function Verification() {
             .includes(searchLower)
         );
       }),
-    [pendingRaw, searchTerm, warehouseFilter]
+    [pendingRaw, searchTerm, locationFilter]
   );
 
-  const hasHistoryFilter = !!searchTerm || warehouseFilter !== "All";
+  const hasHistoryFilter = !!searchTerm || locationFilter !== "All";
   const historyLimit = hasHistoryFilter ? HISTORY_FILTERED_LIMIT : HISTORY_DEFAULT_LIMIT;
-  const completed = historyRecords;
+  const completed = useMemo(
+    () =>
+      locationFilter === "All"
+        ? historyRecords
+        : historyRecords.filter((r) => r.data?.warehouse === locationFilter),
+    [historyRecords, locationFilter]
+  );
 
   const toggleRow = useCallback((id: string) => {
     setSelectedRows((prev) => {
@@ -513,16 +513,17 @@ export default function Verification() {
                 </div>
 
                 <Select
-                  value={warehouseFilter}
-                  onValueChange={setWarehouseFilter}
+                  value={locationFilter}
+                  onValueChange={setLocationFilter}
                 >
                   <SelectTrigger className="w-[160px] bg-white border-slate-200 h-9 text-slate-900">
-                    <SelectValue placeholder="Warehouse" />
+                    <SelectValue placeholder="Location" />
                   </SelectTrigger>
                   <SelectContent className="bg-white">
-                    <SelectItem value="All">All Warehouses</SelectItem>
-                    <SelectItem value="NE Warehouse">NE Warehouse</SelectItem>
-                    <SelectItem value="Others">Others</SelectItem>
+                    <SelectItem value="All">All Locations</SelectItem>
+                    {warehouseOptions.map((loc) => (
+                      <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
 

@@ -30,6 +30,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { cn, formatDate as sharedFormatDate, getFmsTimestamp, canViewPurchaserRecord } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import FreightPaymentsPending from "./freight-payments-pending";
 import FreightPaymentsHistory from "./freight-payments-history";
 
@@ -100,6 +101,8 @@ export default function FreightPayments() {
   const [formData, setFormData] = useState(defaultForm);
   const [calcData, setCalcData] = useState({ freightAmount: 0, advanceAmount: 0 });
   const [selectedColumns, setSelectedColumns] = useState<string[]>(ALL_COLUMN_KEYS);
+  const warehouseOptions = useWarehouseOptions();
+  const [locationFilter, setLocationFilter] = useState("All");
 
   const fetchData = useCallback(async () => {
     setIsLoading(true);
@@ -107,6 +110,7 @@ export default function FreightPayments() {
       const params = new URLSearchParams({ view: "pending" });
       if (role) params.set("role", role);
       if (recordsAccess) params.set("records", recordsAccess);
+      if (locationFilter !== "All") params.set("location", locationFilter);
 
       const res = await fetch(`/api/freight-payment?${params.toString()}`);
       const json = await res.json();
@@ -122,7 +126,7 @@ export default function FreightPayments() {
     } finally {
       setIsLoading(false);
     }
-  }, [role, recordsAccess]);
+  }, [role, recordsAccess, locationFilter]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -140,6 +144,7 @@ export default function FreightPayments() {
       if (searchTerm) params.set("search", searchTerm);
       if (role) params.set("role", role);
       if (recordsAccess) params.set("records", recordsAccess);
+      if (locationFilter !== "All") params.set("location", locationFilter);
 
       const res = await fetch(`/api/freight-payment?${params.toString()}`);
       const json = await res.json();
@@ -155,7 +160,7 @@ export default function FreightPayments() {
     }
     setIsHistoryLoading(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyPage, searchTerm, role, recordsAccess]);
+  }, [historyPage, searchTerm, role, recordsAccess, locationFilter]);
 
   // History only loads once the user opens that tab, and again on page/search change
   // while it's active. Search is debounced; the first load on tab-open is immediate.
@@ -168,13 +173,13 @@ export default function FreightPayments() {
     }, debounceMs);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, historyPage, searchTerm]);
+  }, [activeTab, historyPage, searchTerm, locationFilter]);
 
-  // Changing search resets History back to page 0.
+  // Changing search/location resets History back to page 0.
   useEffect(() => {
     setHistoryPage(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchTerm]);
+  }, [searchTerm, locationFilter]);
 
   const searchLower = useMemo(() => searchTerm.toLowerCase(), [searchTerm]);
 
@@ -413,6 +418,21 @@ export default function FreightPayments() {
                   onChange={handleSearchChange}
                   className="pl-9 bg-white border-indigo-100 focus-visible:ring-indigo-500"
                 />
+              </div>
+              <div className="h-8 w-px bg-indigo-100/60 hidden md:block" />
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="text-sm font-semibold text-slate-700">Location:</span>
+                <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                  <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                    <SelectValue placeholder="All Locations" />
+                  </SelectTrigger>
+                  <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                    <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                    {warehouseOptions.map((loc) => (
+                      <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
               <div className="h-8 w-px bg-indigo-100/60 hidden md:block" />
               <div className="flex items-center gap-2">

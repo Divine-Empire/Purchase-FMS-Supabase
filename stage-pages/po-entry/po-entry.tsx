@@ -40,7 +40,7 @@ const HISTORY_DEFAULT_LIMIT = 100;
 const HISTORY_FILTERED_LIMIT = 200;
 
 export default function Stage5() {
-  const { role, records: recordsAccess } = useAuth();
+  const { role, records: recordsAccess, user } = useAuth();
   const isAdmin = role?.toUpperCase() === "ADMIN";
   const [open, setOpen] = useState(false);
 
@@ -81,6 +81,18 @@ export default function Stage5() {
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  // OTP orders still waiting for the items in this PO (null = loading). otpPick: ticked rows,
+  // key "recordId|indentCreationId|item name" -> qty this PO line covers for that order.
+  const [otpDemand, setOtpDemand] = useState<any[] | null>([]);
+  const [otpDemandError, setOtpDemandError] = useState<string | null>(null);
+  const [otpPick, setOtpPick] = useState<Record<string, string>>({});
+  const otpKey = (recordId: string, d: any) => `${recordId}|${d.indentCreationId}|${d.itemName}`;
+  const otpMatches = (record: any, d: any) =>
+    (!!d.itemCode && String(record?.data?.itemCode || "").trim().toLowerCase() === d.itemCode.trim().toLowerCase()) ||
+    String(record?.data?.itemName || "").trim().toLowerCase() === d.itemName.trim().toLowerCase();
+  const otpSelectedFor = (recordId: string) =>
+    Object.entries(otpPick).filter(([k]) => k.startsWith(`${recordId}|`)).reduce((sum, [, q]) => sum + (Number(q) || 0), 0);
 
   // Shared fields for bulk PO
   const [commonPONumber, setCommonPONumber] = useState("");
@@ -345,6 +357,40 @@ export default function Stage5() {
     setCommonPkgAmount("");
     setCommonPkgGST("");
     setOpen(true);
+
+    // Load the OTP orders waiting for these items; an order whose own PFMS indent is this
+    // PO line comes pre-ticked with its full pending qty.
+    const recs = selectedRecordIds.map((id) => pending.find((r) => r.id === id)).filter(Boolean) as any[];
+    setOtpPick({});
+    setOtpDemand(null);
+    setOtpDemandError(null);
+    const q = new URLSearchParams({
+      codes: recs.map((r) => r.data.itemCode).filter(Boolean).join(","),
+      names: recs.map((r) => r.data.itemName).filter(Boolean).join("|"),
+    });
+    fetch(`/api/otp-link?${q}`)
+      .then((res) => res.json())
+      .then((json) => {
+        if (!json.success) throw new Error(json.error || "Could not load OTP orders");
+        const rows: any[] = json.data || [];
+        const pick: Record<string, string> = {};
+        const used = new Set<string>();
+        for (const r of recs) {
+          for (const d of rows) {
+            const id = `${d.indentCreationId}|${d.itemName}`;
+            if (!used.has(id) && otpMatches(r, d) && (d.ownIndentNos || []).includes(r.data.indentNumber)) {
+              pick[otpKey(r.id, d)] = String(d.pending);
+              used.add(id);
+            }
+          }
+        }
+        setOtpDemand(rows);
+        setOtpPick(pick);
+      })
+      .catch((err) => {
+        setOtpDemand([]);
+        setOtpDemandError(err.message);
+      });
   };
 
   const handleBulkSubmit = async (e: React.FormEvent) => {
@@ -371,6 +417,24 @@ export default function Stage5() {
 
     if (!allValid) {
       toast.error("Please fill all required fields for selected records.");
+      return;
+    }
+
+    // OTP orders ticked for this PO: each qty within that order's pending, and per PO line
+    // never more than the line's own qty.
+    const otpAllocations = Object.entries(otpPick).map(([k, qty]) => {
+      const [recordId, indentCreationId] = k.split("|");
+      const d = (otpDemand || []).find((x) => otpKey(recordId, x) === k);
+      return { recordId, indentCreationId, itemName: d?.itemName, itemCode: d?.itemCode, qty: Number(qty), pending: d?.pending ?? 0 };
+    });
+    const badQty = otpAllocations.find((a) => !(a.qty > 0) || a.qty > a.pending);
+    if (badQty) {
+      toast.error(`OTP order qty for ${badQty.itemName} must be between 1 and ${badQty.pending}.`);
+      return;
+    }
+    const overLine = selectedRecordIds.find((id) => otpSelectedFor(id) > (parseFloat(pending.find((r) => r.id === id)?.data?.quantity) || 0));
+    if (overLine) {
+      toast.error(`OTP orders ticked for ${pending.find((r) => r.id === overLine)?.data?.itemName} exceed this PO line's qty.`);
       return;
     }
 
@@ -443,12 +507,19 @@ export default function Stage5() {
             poCopy: finalFileUrl,
             pkgAmount: commonPkgAmount || null,
             pkgGST: commonPkgGST || null,
-            records: recordsPayload
+            records: recordsPayload,
+            otpAllocations: otpAllocations.map(({ pending: _p, ...a }) => a),
+            by: user
           })
         });
 
         const result = await res.json();
         if (!result.success) throw new Error(result.error || "Failed to submit PO Entry");
+        if (result.otpError) {
+          toast.error("PO saved, but OTP orders were NOT linked", { description: result.otpError, duration: 12000 });
+        } else if (result.otpLinked) {
+          toast.success(`${result.otpLinked} OTP order item${result.otpLinked > 1 ? "s" : ""} linked to PO ${commonPONumber}`);
+        }
 
         invalidateSidebarCounts();
         await fetchData();
@@ -875,6 +946,70 @@ export default function Stage5() {
                       Vendor: <span className="font-bold text-indigo-950">{v.name}</span> | Rate: <span className="font-bold text-slate-700">₹{v.rate}</span>
                     </div>
                   </div>
+
+                  {/* OTP orders waiting for this item: tick the ones this PO line covers */}
+                  {(() => {
+                    const rows = (otpDemand || []).filter((d) => otpMatches(record, d));
+                    const selected = otpSelectedFor(recordId);
+                    const lineQty = parseFloat(record.data.quantity) || 0;
+                    if (otpDemand === null) {
+                      return (
+                        <p className="mb-4 flex items-center gap-2 text-xs text-slate-500">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading OTP orders waiting for this item…
+                        </p>
+                      );
+                    }
+                    if (otpDemandError) return <p className="mb-4 text-xs text-red-600">OTP orders could not be loaded: {otpDemandError}</p>;
+                    if (rows.length === 0) return null;
+                    return (
+                      <div className="mb-4 rounded-lg border border-indigo-100">
+                        <div className="flex items-center justify-between gap-2 border-b border-indigo-50 bg-indigo-50/30 px-3 py-2">
+                          <p className="text-xs font-semibold text-indigo-950">OTP orders waiting for this item — tick the ones this PO covers</p>
+                          <p className={cn("text-xs font-bold", selected > lineQty ? "text-red-600" : "text-slate-600")}>
+                            Selected {selected} of PO qty {lineQty}
+                          </p>
+                        </div>
+                        <div className="divide-y divide-indigo-50">
+                          {rows.map((d) => {
+                            const k = otpKey(recordId, d);
+                            const checked = k in otpPick;
+                            return (
+                              <label key={k} className="grid cursor-pointer grid-cols-[auto_1fr_auto] items-center gap-3 px-3 py-2 text-xs">
+                                <Checkbox
+                                  checked={checked}
+                                  onCheckedChange={(on) =>
+                                    setOtpPick((prev) => {
+                                      const next = { ...prev };
+                                      if (on) next[k] = String(d.pending);
+                                      else delete next[k];
+                                      return next;
+                                    })
+                                  }
+                                />
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-indigo-950">{d.orderNo} <span className="font-normal text-slate-500">CRM: {d.crmName || "-"}</span></p>
+                                  <p className="truncate text-slate-500">{d.companyName}</p>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <span className="text-slate-500">Pending {d.pending}</span>
+                                  <Input
+                                    type="number"
+                                    min={1}
+                                    max={d.pending}
+                                    disabled={!checked}
+                                    value={otpPick[k] ?? ""}
+                                    onChange={(e) => setOtpPick((prev) => ({ ...prev, [k]: e.target.value }))}
+                                    className="h-7 w-20 text-right"
+                                    aria-label={`Qty for ${d.orderNo}`}
+                                  />
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                     <div className="space-y-2">

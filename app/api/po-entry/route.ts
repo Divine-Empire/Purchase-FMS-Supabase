@@ -3,6 +3,7 @@ import { supabase } from "@/utils/supabase/server";
 import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
 import { canViewPurchaserRecord, sortByIndentNumber } from "@/lib/utils";
+import { callOtp } from "@/lib/otp-link";
 
 // Short-lived in-memory cache for this stage's raw fetch (indents + cancellations) —
 // same pattern as app/api/dashboard/route.ts. 45s TTL means bursts of GETs within that
@@ -180,6 +181,7 @@ export async function GET(request: NextRequest) {
             indentNumber: row.indentNo,
             timestamp: row.timestamp || negotiationData.timestamp,
             itemName: row.itemName || "",
+            itemCode: row.itemCode || "",
             quantity: approval.approvedQty || 0, // approvedQty from Stage 2
             planned4: negotiationData.plannedPOEntry, // plannedPOEntry from negotiation table
             actual4: hasPOEntry ? poData.timestamp : null, // actual PO entry date
@@ -460,7 +462,20 @@ export async function POST(request: NextRequest) {
       }
 
       poEntryRawCache = null;
-      return NextResponse.json({ success: true });
+
+      // OTP orders this PO covers (ticked in the PO form). The PO is already saved, so an OTP
+      // failure is reported back, not thrown: the purchaser sees it and the PO stays intact.
+      // pfms_indent_no = the PO line's own indent, which OTP later asks status for.
+      const otpRows = (Array.isArray(body.otpAllocations) ? body.otpAllocations : []).map((a: any) => ({
+        indent_creation_id: a.indentCreationId,
+        item_name: a.itemName,
+        item_code: a.itemCode || null,
+        qty: Number(a.qty),
+        pfms_indent_no: a.recordId.length > 36 ? a.recordId.substring(0, a.recordId.length - 37) : a.recordId,
+      }));
+      if (otpRows.length === 0) return NextResponse.json({ success: true });
+      const otp = await callOtp({ body: { poNumber, by: body.by || null, rows: otpRows } });
+      return NextResponse.json({ success: true, otpLinked: otp.ok ? otpRows.length : 0, otpError: otp.ok ? null : otp.error });
     }
 
     return NextResponse.json({ success: false, error: "Invalid action" }, { status: 400 });

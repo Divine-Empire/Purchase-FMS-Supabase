@@ -165,7 +165,7 @@ export async function POST(request: NextRequest) {
 
     // --- CASE 1: INSERT INDENT ---
     if (action === "insertIndent") {
-      const { createdBy, warehouseLocation, leadTime, attachment, items } = body;
+      const { createdBy, warehouseLocation, leadTime, attachment, items, remarks } = body;
 
       if (!items || items.length === 0) {
         return NextResponse.json({ success: false, error: "No items provided" }, { status: 400 });
@@ -221,6 +221,8 @@ export async function POST(request: NextRequest) {
         leadTime: leadTime || null,
         uom: item.uom || null,
         attachment: attachment || null,
+        // OTP sends "OTP Order: DO-xxxx" here: the only trail from a PFMS indent back to its order.
+        remarks: remarks || null,
         status: "pending",
         plannedIndentApproval,
         purchaser: purchaserMap[item.itemName?.trim()] ?? null,

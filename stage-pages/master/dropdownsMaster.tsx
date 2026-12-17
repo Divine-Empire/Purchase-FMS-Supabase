@@ -90,6 +90,7 @@ interface ItemRecord {
   commonItemName?: string;
   gstPercent?: number | null;
   hsnCode?: string;
+  srnRequired?: boolean;
 }
 
 // Items Master list: fetched 5 pages at a time (100 rows/block) and cached briefly, same
@@ -267,7 +268,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
 
   // Modals for Items & Vendors
   const [openItemModal, setOpenItemModal] = useState(false);
-  const [newItem, setNewItem] = useState({ itemCode: "", category: "", itemName: "", purchaser: "", commonItemName: "", gstPercent: "18", hsnCode: "" });
+  const [newItem, setNewItem] = useState({ itemCode: "", category: "", itemName: "", purchaser: "", commonItemName: "", gstPercent: "18", hsnCode: "", srnRequired: "no" });
   const [addItemError, setAddItemError] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("");
   const [manualCategory, setManualCategory] = useState("");
@@ -276,7 +277,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
 
   // Edit Item Modal
   const [openEditItemModal, setOpenEditItemModal] = useState(false);
-  const [editingItem, setEditingItem] = useState({ id: "", itemCode: "", category: "", itemName: "", purchaser: "", commonItemName: "", gstPercent: "18", hsnCode: "" });
+  const [editingItem, setEditingItem] = useState({ id: "", itemCode: "", category: "", itemName: "", purchaser: "", commonItemName: "", gstPercent: "18", hsnCode: "", srnRequired: "no" });
   const [editSelectedCategory, setEditSelectedCategory] = useState("");
   const [editManualCategory, setEditManualCategory] = useState("");
   const [isSavingItem, setIsSavingItem] = useState(false);
@@ -779,12 +780,13 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
           commonItemName: finalCommonName || undefined,
           gstPercent: newItem.gstPercent,
           hsnCode: newItem.hsnCode,
+          srnRequired: newItem.srnRequired,
         }),
       });
       const json = await res.json();
       if (json.success) {
         toast.success("Item added successfully");
-        setNewItem({ itemCode: "", category: "", itemName: "", purchaser: "", commonItemName: "", gstPercent: "18", hsnCode: "" });
+        setNewItem({ itemCode: "", category: "", itemName: "", purchaser: "", commonItemName: "", gstPercent: "18", hsnCode: "", srnRequired: "no" });
         setSelectedCategory("");
         setManualCategory("");
         setAddItemError("");
@@ -815,6 +817,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
       commonItemName: item.commonItemName || "",
       gstPercent: item.gstPercent !== null && item.gstPercent !== undefined ? String(item.gstPercent) : "18",
       hsnCode: item.hsnCode || "",
+      srnRequired: item.srnRequired ? "yes" : "no",
     });
     // Pre-select the existing category if it's a known one, else fall back to manual entry
     if (item.category && itemCategoryOptions.includes(item.category)) {
@@ -872,6 +875,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
           commonItemName: finalCommonName || undefined,
           gstPercent: editingItem.gstPercent,
           hsnCode: editingItem.hsnCode,
+          srnRequired: editingItem.srnRequired,
         }),
       });
       const json = await res.json();
@@ -1312,7 +1316,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
               <Button
                 onClick={() => {
                   fetchItemCategories();
-                  setNewItem({ itemCode: "", category: "", itemName: "", purchaser: "", commonItemName: "", gstPercent: "18", hsnCode: "" });
+                  setNewItem({ itemCode: "", category: "", itemName: "", purchaser: "", commonItemName: "", gstPercent: "18", hsnCode: "", srnRequired: "no" });
                   setSelectedCategory("");
                   setManualCategory("");
                   setAddItemError("");
@@ -2195,6 +2199,19 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
                 />
               </div>
             </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="srnRequiredSelect" className="text-xs font-bold text-[#172030]">SRN Required</Label>
+                <select
+                  id="srnRequiredSelect"
+                  value={newItem.srnRequired}
+                  onChange={(e) => setNewItem((prev) => ({ ...prev, srnRequired: e.target.value }))}
+                  className="flex h-9 w-full rounded-md border border-[#c3cedb] bg-white px-3 py-1 text-xs font-semibold shadow-xs transition-colors focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-[#0c1320] cursor-pointer"
+                >
+                  <option value="no">No — serial optional</option>
+                  <option value="yes">Yes — serial mandatory while packing</option>
+                </select>
+                <p className="text-[10px] text-[#667085]">Applies to all items sharing this common name (Lite / UT).</p>
+              </div>
           </div>
           <DialogFooter className="gap-2 sm:gap-0 border-t border-[#dbe3ec] pt-3">
             <Button
@@ -2330,6 +2347,19 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
                 />
               </div>
             </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="editSrnRequiredSelect" className="text-xs font-bold text-[#172030]">SRN Required</Label>
+                <select
+                  id="editSrnRequiredSelect"
+                  value={editingItem.srnRequired}
+                  onChange={(e) => setEditingItem((prev) => ({ ...prev, srnRequired: e.target.value }))}
+                  className="flex h-9 w-full rounded-md border border-[#c3cedb] bg-white px-3 py-1 text-xs font-semibold shadow-xs transition-colors focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-[#0c1320] cursor-pointer"
+                >
+                  <option value="no">No — serial optional</option>
+                  <option value="yes">Yes — serial mandatory while packing</option>
+                </select>
+                <p className="text-[10px] text-[#667085]">Applies to all items sharing this common name (Lite / UT).</p>
+              </div>
           </div>
           <DialogFooter className="gap-2 sm:gap-0 border-t border-[#dbe3ec] pt-3">
             <Button

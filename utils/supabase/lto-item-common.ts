@@ -5,7 +5,7 @@
 // moved yet; PFMS reads and writes the common.
 
 // PostgREST embed for an lto_items select: "..., " + COMMON_FIELDS_EMBED
-export const COMMON_FIELDS_EMBED = "lto_item_commons(common_item_name, item_category, purchaser, gst_percent, hsn_code)";
+export const COMMON_FIELDS_EMBED = "lto_item_commons(common_item_name, item_category, purchaser, gst_percent, hsn_code, srn_required)";
 
 // lto_items row with the embedded common -> row with the common's fields flattened onto it.
 export function withCommonFields<T extends Record<string, any>>(row: T): T & {
@@ -14,6 +14,7 @@ export function withCommonFields<T extends Record<string, any>>(row: T): T & {
   purchaser: string | null;
   gst_percent: number | null;
   hsn_code: string | null;
+  srn_required: boolean;
 } {
   const common = row?.lto_item_commons || {};
   const { lto_item_commons: _ignored, ...rest } = row || ({} as T);
@@ -24,6 +25,7 @@ export function withCommonFields<T extends Record<string, any>>(row: T): T & {
     purchaser: common.purchaser ?? null,
     gst_percent: common.gst_percent ?? null,
     hsn_code: common.hsn_code ?? null,
+    srn_required: common.srn_required === true,
   };
 }
 
@@ -46,6 +48,7 @@ export async function setItemCommonFields(
     commonItemName?: string | null;
     gstPercent?: number | null;
     hsnCode?: string | null;
+    srnRequired?: boolean; // omit to leave unchanged
   },
   updatedBy: string
 ) {
@@ -57,6 +60,7 @@ export async function setItemCommonFields(
     p_common_item_name: fields.commonItemName ?? null,
     p_gst_percent: fields.gstPercent ?? null,
     p_hsn_code: fields.hsnCode ?? null,
+    p_srn_required: fields.srnRequired ?? null,
   });
   if (error) {
     const match = /^DUPLICATE_COMMON_NAME:(.*)$/.exec(error.message || "");

@@ -296,6 +296,7 @@ export async function GET(request: Request) {
         commonItemName: (r.common_item_name || "").trim(),
         gstPercent: r.gst_percent ?? null,
         hsnCode: (r.hsn_code || "").trim(),
+        srnRequired: r.srn_required === true,
       }));
       return NextResponse.json({
         success: true,
@@ -457,6 +458,7 @@ export async function GET(request: Request) {
       commonItemName: (r.common_item_name || "").trim(),
       gstPercent: r.gst_percent ?? null,
       hsnCode: (r.hsn_code || "").trim(),
+      srnRequired: r.srn_required === true,
     }));
 
     const vendors = (vendorRows || []).map((r: any) => ({
@@ -596,7 +598,7 @@ export async function POST(request: Request) {
     }
 
     if (action === "addItem") {
-      const { category, itemName, purchaser, commonItemName, gstPercent, hsnCode } = body;
+      const { category, itemName, purchaser, commonItemName, gstPercent, hsnCode, srnRequired } = body;
       if (!category || !itemName) {
         return NextResponse.json({ success: false, error: "Missing category or itemName" }, { status: 400 });
       }
@@ -639,6 +641,7 @@ export async function POST(request: Request) {
             commonItemName: commonItemName?.trim() || null,
             gstPercent: gstPercent === "" || gstPercent === undefined || gstPercent === null ? null : Number(gstPercent),
             hsnCode: hsnCode?.trim() || null,
+            srnRequired: srnRequired === undefined ? undefined : srnRequired === true || srnRequired === "yes",
           },
           "pfms-item-master"
         );
@@ -652,7 +655,7 @@ export async function POST(request: Request) {
     }
 
     if (action === "updateItem") {
-      const { id, itemCode, category, itemName, purchaser, commonItemName, gstPercent, hsnCode } = body;
+      const { id, itemCode, category, itemName, purchaser, commonItemName, gstPercent, hsnCode, srnRequired } = body;
       if (!id) {
         return NextResponse.json({ success: false, error: "Missing id" }, { status: 400 });
       }
@@ -688,6 +691,7 @@ export async function POST(request: Request) {
             commonItemName: commonItemName?.trim() || null,
             gstPercent: gstPercent === "" || gstPercent === undefined || gstPercent === null ? null : Number(gstPercent),
             hsnCode: hsnCode?.trim() || null,
+            srnRequired: srnRequired === undefined ? undefined : srnRequired === true || srnRequired === "yes",
           },
           "pfms-item-master"
         );

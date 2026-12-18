@@ -3,6 +3,7 @@
 import React from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import PaginatedTable from "@/components/paginated-table";
 
 interface SerialGenerationPendingProps {
   pendingGroups: any[];
@@ -14,6 +15,8 @@ interface SerialGenerationPendingProps {
   PENDING_COLUMNS: readonly { readonly key: string; readonly label: string }[];
   renderCell: (data: any, key: string) => React.ReactNode;
   formatDateDash: (date: any) => string;
+  fillHeight?: boolean;
+  server?: any;
 }
 
 export default function SerialGenerationPending({
@@ -26,30 +29,36 @@ export default function SerialGenerationPending({
   PENDING_COLUMNS,
   renderCell,
   formatDateDash,
+  fillHeight,
+  server,
 }: SerialGenerationPendingProps) {
   return (
-    <div className="border rounded-lg overflow-x-auto h-[70vh] relative">
-      <table className="w-full caption-bottom text-sm border-separate border-spacing-0 min-w-max">
-        <thead className="sticky top-0 z-30 bg-slate-900 shadow-xs border-none text-center">
-          <tr className="hover:bg-transparent border-none bg-slate-900 text-white">
-            <th className="sticky left-0 z-40 bg-slate-900 w-[170px] border-b border-slate-800 text-center whitespace-nowrap px-4 py-3 font-bold text-white uppercase text-[11px] tracking-wider">
-              Actions
+    <PaginatedTable
+      items={pendingGroups}
+      getRowKey={(group) => group.invoiceNo}
+      recordLabel="records"
+      fillHeight={fillHeight}
+      server={server}
+      pageSizeOptions={[25, 50, 100]}
+      renderHeader={() => (
+        <tr className="hover:bg-transparent border-none bg-slate-900 text-white">
+          <th className="sticky left-0 z-40 bg-slate-900 w-[170px] border-b border-slate-800 text-center whitespace-nowrap px-4 py-3 font-bold text-white uppercase text-[11px] tracking-wider">
+            Actions
+          </th>
+          {PENDING_COLUMNS.map((c) => (
+            <th
+              key={c.key}
+              className="bg-slate-900 border-b border-slate-800 text-center px-4 py-3 font-bold text-white whitespace-nowrap uppercase text-[11px] tracking-wider"
+            >
+              {c.label}
             </th>
-            {PENDING_COLUMNS.map((c) => (
-              <th
-                key={c.key}
-                className="bg-slate-900 border-b border-slate-800 text-center px-4 py-3 font-bold text-white whitespace-nowrap uppercase text-[11px] tracking-wider"
-              >
-                {c.label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {pendingGroups.map((group) => {
+          ))}
+        </tr>
+      )}
+      renderRow={(group) => {
             const isExpanded = !!expandedInvoices[group.invoiceNo];
             return (
-              <React.Fragment key={group.invoiceNo}>
+              <>
                 {/* Group Header Row */}
                 <tr
                   className="bg-slate-100/80 cursor-pointer hover:bg-slate-200/60"
@@ -140,11 +149,9 @@ export default function SerialGenerationPending({
                       </tr>
                     );
                   })}
-              </React.Fragment>
+              </>
             );
-          })}
-        </tbody>
-      </table>
-    </div>
+      }}
+    />
   );
 }

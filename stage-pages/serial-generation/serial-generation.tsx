@@ -19,12 +19,13 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
-import { Loader2, Search, ShieldAlert, Eye, Printer, PlusCircle, Check, ChevronsUpDown, Download, X, ClipboardList, History } from "lucide-react";
+import { Loader2, Search, ShieldAlert, Eye, Printer, PlusCircle, Check, ChevronsUpDown, Download, X, ClipboardList, History, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
-import { cn, formatDate, parseSheetDate, getFmsTimestamp, formatDateTimeDash, sortByIndentNumber, canViewPurchaserRecord } from "@/lib/utils";
+import { cn, formatDate, parseSheetDate, getFmsTimestamp, formatDateTimeDash } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
+import { useDebounce } from "@/hooks/use-debounce";
 import { Label } from "@/components/ui/label";
 import {
     Command,
@@ -425,21 +426,46 @@ const Combobox = ({
 
 export default function SerialGeneration() {
     const { role, records: recordsAccess } = useAuth();
-    const [pendingRecords, setPendingRecords] = useState<any[]>([]);
-    const [historyRecords, setHistoryRecords] = useState<any[]>([]);
-    const [isLoading, setIsLoading] = useState(false);
+    // Server-paginated rows for whichever tab is active — see fetchTabPage in
+    // app/api/serial-generation/route.ts. Each tab keeps its own page/pageSize so switching
+    // tabs doesn't reset the other one's position.
+    const [pendingRows, setPendingRows] = useState<any[]>([]);
+    const [historyRows, setHistoryRows] = useState<any[]>([]);
+    const [pendingTotal, setPendingTotal] = useState(0);
+    const [historyTotal, setHistoryTotal] = useState(0);
+    const [pendingPage, setPendingPage] = useState(1);
+    const [historyPage, setHistoryPage] = useState(1);
+    const [pendingPageSize, setPendingPageSize] = useState(25);
+    const [historyPageSize, setHistoryPageSize] = useState(25);
+    // Badge counts shown on the Pending/History tabs — fetched separately (row-free) so they
+    // always reflect the active search/location filter without needing the rows themselves.
+    const [pendingCount, setPendingCount] = useState(0);
+    const [historyCount, setHistoryCount] = useState(0);
+    const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+    const [tabLoading, setTabLoading] = useState(false);
+    // Bumped after a mutation (serial generation submit) to force a refetch of the active tab
+    // even when none of the other fetch dependencies (page/filters) changed.
+    const [refreshNonce, setRefreshNonce] = useState(0);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [searchTerm, setSearchTerm] = useState("");
+    const debouncedSearchTerm = useDebounce(searchTerm, 400);
     const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
     const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
     const warehouseOptions = useWarehouseOptions();
     const [locationFilter, setLocationFilter] = useState("All");
+    const [filterDialogOpen, setFilterDialogOpen] = useState(false);
+    const activeFilterCount = (indentFilter !== "no_filter" ? 1 : 0) + (locationFilter !== "All" ? 1 : 0);
 
     const [open, setOpen] = useState(false);
     const [selectedRecords, setSelectedRecords] = useState<any[]>([]);
     const [entriesMap, setEntriesMap] = useState<Record<string, WarrantyEntry[]>>({});
     const [isSerialEnabled, setIsSerialEnabled] = useState(true);
     const [selectedPendingIds, setSelectedPendingIds] = useState<Set<string>>(new Set());
+    // Keeps the actual selected record objects (not just ids) because pendingRows only ever
+    // holds the current page — a record selected on an earlier page would otherwise be lost
+    // once the user pages forward. Selection is restricted to one invoice group at a time
+    // (see handleCheckboxChange), so this map stays small.
+    const [selectedRecordsMap, setSelectedRecordsMap] = useState<Map<string, any>>(new Map());
     const [selectedInvoiceGroup, setSelectedInvoiceGroup] = useState<string | null>(null);
     const [isAutoMode, setIsAutoMode] = useState(false);
     const [vendorCodes, setVendorCodes] = useState<Record<string, string>>({});
@@ -484,64 +510,89 @@ export default function SerialGeneration() {
     const [directIsCheckingSequence, setDirectIsCheckingSequence] = useState(false);
     const [directPreviewContent, setDirectPreviewContent] = useState<Record<number, string>>({});
 
-    const fetchData = useCallback(async () => {
-        setIsLoading(true);
-        try {
-            const res = await fetch("/api/serial-generation");
-            const json = await res.json();
-            if (json.success) {
-                setPendingRecords(json.pending || []);
-                setHistoryRecords(json.history || []);
-                if (json.itemCodeMap) setItemCodeMap(json.itemCodeMap);
-                if (json.vendorCodeMap) setVendorCodes(json.vendorCodeMap);
-            } else {
-                toast.error(json.error || "Failed to load data");
+    // Reset to page 1 whenever search/location change — a stale page number from before the
+    // filter changed would otherwise show "page 3 of 1" or an empty page.
+    useEffect(() => {
+        setPendingPage(1);
+        setHistoryPage(1);
+    }, [debouncedSearchTerm, locationFilter]);
+
+    // Fetches whichever tab is currently active — the other tab's rows are left alone (they'll
+    // refetch fresh the moment the user switches to it, since activeTab is itself a dependency).
+    useEffect(() => {
+        let cancelled = false;
+        async function run() {
+            setTabLoading(true);
+            try {
+                const page = activeTab === "pending" ? pendingPage : historyPage;
+                const pageSize = activeTab === "pending" ? pendingPageSize : historyPageSize;
+                const params = new URLSearchParams({
+                    tab: activeTab,
+                    page: String(page),
+                    pageSize: String(pageSize),
+                    search: debouncedSearchTerm,
+                    indentFilter,
+                    location: locationFilter,
+                });
+                if (role) params.set("role", role);
+                if (recordsAccess) params.set("records", recordsAccess);
+                const res = await fetch(`/api/serial-generation?${params.toString()}`);
+                const json = await res.json();
+                if (cancelled) return;
+                if (json.success) {
+                    if (activeTab === "pending") {
+                        setPendingRows(json.rows || []);
+                        setPendingTotal(json.totalCount || 0);
+                    } else {
+                        setHistoryRows(json.rows || []);
+                        setHistoryTotal(json.totalCount || 0);
+                    }
+                    if (json.itemCodeMap) setItemCodeMap((prev) => ({ ...prev, ...json.itemCodeMap }));
+                    if (json.vendorCodeMap) setVendorCodes((prev) => ({ ...prev, ...json.vendorCodeMap }));
+                } else {
+                    toast.error(json.error || "Failed to load data");
+                }
+            } catch (e) {
+                if (!cancelled) {
+                    console.error("Fetch error:", e);
+                    toast.error("Failed to load data");
+                }
             }
-        } catch (e) {
-            console.error("Fetch error:", e);
-            toast.error("Failed to load data");
+            if (!cancelled) {
+                setTabLoading(false);
+                setHasLoadedOnce(true);
+            }
         }
-        setIsLoading(false);
-    }, []);
+        run();
+        return () => { cancelled = true; };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [activeTab, pendingPage, historyPage, pendingPageSize, historyPageSize, debouncedSearchTerm, indentFilter, locationFilter, role, recordsAccess, refreshNonce]);
 
-    useEffect(() => { fetchData(); }, [fetchData]);
-
-    const applySearch = useCallback((records: any[]) => {
-        let result = records;
-        if (locationFilter !== "All") {
-            result = result.filter((r) => r.data.warehouseLocation === locationFilter);
+    // Row-free counts for the tab badges — same filters as the rows fetch above, minus pagination.
+    useEffect(() => {
+        let cancelled = false;
+        async function run() {
+            try {
+                const params = new URLSearchParams({ counts: "true", search: debouncedSearchTerm, location: locationFilter });
+                if (role) params.set("role", role);
+                if (recordsAccess) params.set("records", recordsAccess);
+                const res = await fetch(`/api/serial-generation?${params.toString()}`);
+                const json = await res.json();
+                if (cancelled || !json.success) return;
+                setPendingCount(json.pendingCount || 0);
+                setHistoryCount(json.historyCount || 0);
+            } catch (e) {
+                console.error("Counts fetch error:", e);
+            }
         }
-        if (!searchTerm) return result;
-        const lower = searchTerm.toLowerCase();
-        return result.filter((r) =>
-            r.data.indentNo?.toLowerCase().includes(lower) ||
-            r.data.itemName?.toLowerCase().includes(lower) ||
-            r.data.vendorName?.toLowerCase().includes(lower) ||
-            String(r.data.poNumber || "").toLowerCase().includes(lower) ||
-            String(r.data.invoiceNo || "").toLowerCase().includes(lower)
-        );
-    }, [searchTerm, locationFilter]);
+        run();
+        return () => { cancelled = true; };
+    }, [debouncedSearchTerm, locationFilter, role, recordsAccess, refreshNonce]);
 
-    // Purchaser-based record access: only show records this user is allowed to see.
-    const visiblePendingRecords = useMemo(
-        () => pendingRecords.filter((r) => canViewPurchaserRecord(r.data?.purchaser, recordsAccess, role)),
-        [pendingRecords, recordsAccess, role]
-    );
-    const visibleHistoryRecords = useMemo(
-        () => historyRecords.filter((r) => canViewPurchaserRecord(r.data?.purchaser, recordsAccess, role)),
-        [historyRecords, recordsAccess, role]
-    );
+    const refetchActiveTab = useCallback(() => setRefreshNonce((n) => n + 1), []);
 
-    const pending = useMemo(() => {
-        const items = applySearch(visiblePendingRecords);
-        return sortByIndentNumber(items, indentFilter === "decreasing" ? "desc" : "asc");
-    }, [visiblePendingRecords, applySearch, indentFilter]);
-
-    const history = useMemo(() => {
-        const items = applySearch(visibleHistoryRecords);
-        return sortByIndentNumber(items, indentFilter === "decreasing" ? "desc" : "asc");
-    }, [visibleHistoryRecords, applySearch, indentFilter]);
-
+    // Pending is grouped by invoice for display (expand/collapse) — grouping only ever runs
+    // over the current page's rows now, not the whole dataset.
     const pendingGroups = useMemo(() => {
         const groups: Record<string, {
             invoiceNo: string;
@@ -550,7 +601,7 @@ export default function SerialGeneration() {
             records: any[];
         }> = {};
 
-        pending.forEach((rec) => {
+        pendingRows.forEach((rec) => {
             const invNo = rec.data.invoiceNo || "No Invoice";
             if (!groups[invNo]) {
                 groups[invNo] = {
@@ -564,7 +615,7 @@ export default function SerialGeneration() {
         });
 
         return Object.values(groups);
-    }, [pending]);
+    }, [pendingRows]);
 
     const [expandedInvoices, setExpandedInvoices] = useState<Record<string, boolean>>({});
 
@@ -584,11 +635,13 @@ export default function SerialGeneration() {
                     const newSet = new Set<string>();
                     newSet.add(rec.id);
                     setSelectedInvoiceGroup(invNo);
+                    setSelectedRecordsMap(new Map([[rec.id, rec]]));
                     return newSet;
                 } else {
                     const newSet = new Set(prev);
                     newSet.add(rec.id);
                     setSelectedInvoiceGroup(invNo);
+                    setSelectedRecordsMap((prevMap) => new Map(prevMap).set(rec.id, rec));
                     return newSet;
                 }
             });
@@ -600,6 +653,11 @@ export default function SerialGeneration() {
                     setSelectedInvoiceGroup(null);
                 }
                 return newSet;
+            });
+            setSelectedRecordsMap((prevMap) => {
+                const next = new Map(prevMap);
+                next.delete(rec.id);
+                return next;
             });
         }
     }, [selectedInvoiceGroup]);
@@ -1111,15 +1169,16 @@ export default function SerialGeneration() {
             toast.success("Serial Generation recorded successfully!");
             setOpen(false);
             setSelectedPendingIds(new Set());
+            setSelectedRecordsMap(new Map());
             setSelectedInvoiceGroup(null);
-            fetchData();
+            refetchActiveTab();
         } catch (err: any) {
             console.error(err);
             toast.error(err.message || "Submission failed");
         } finally {
             setIsSubmitting(false);
         }
-    }, [selectedRecords, entriesMap, isSerialEnabled, fetchData, itemCodeMap, vendorCodes]);
+    }, [selectedRecords, entriesMap, isSerialEnabled, refetchActiveTab, itemCodeMap, vendorCodes]);
 
     const updateDirectEntry = useCallback((idx: number, value: string) => {
         setDirectEntries((prev) => {
@@ -1236,7 +1295,7 @@ export default function SerialGeneration() {
             });
             setDirectEntries([]);
             setDirectPreviewContent({});
-            fetchData();
+            refetchActiveTab();
         } catch (err: any) {
             console.error(err);
             toast.error(err.message || "Submission failed");
@@ -1295,59 +1354,18 @@ export default function SerialGeneration() {
     }, []);
 
     return (
-        <div className="p-6 min-h-screen bg-[#f8fafc]">
-            <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as any)} className="w-full">
-                <div className="sticky top-0 z-50 bg-[#f8fafc] -mx-6 px-6 pt-2 pb-4 mb-4 border-b shadow-sm">
-                    <div className="mb-6 p-6 bg-white border rounded-lg shadow-sm">
-                        <div className="flex items-start justify-between flex-wrap gap-4">
-                            <div className="flex items-center gap-3">
-                                <ShieldAlert className="w-7 h-7 text-amber-600" />
-                                <div>
-                                    <h2 className="text-2xl font-bold text-slate-900">Stage: Serial Generation</h2>
-                                </div>
-                            </div>
-                            <div className="flex items-center gap-4 flex-1 max-w-2xl justify-end">
-                                {selectedPendingIds.size > 0 && (
-                                    <Button
-                                        onClick={() => {
-                                            const selectedRecs = pendingRecords.filter(r => selectedPendingIds.has(r.id));
-                                            openForm(selectedRecs);
-                                        }}
-                                        className="bg-blue-600 hover:bg-blue-700 text-white font-medium shadow-sm transition-all"
-                                    >
-                                        Generate Serials ({selectedPendingIds.size} selected)
-                                    </Button>
-                                )}
-                                <Button
-                                    onClick={() => setDirectFormOpen(true)}
-                                    className="bg-amber-600 hover:bg-amber-700 text-white font-medium shadow-sm transition-colors"
-                                >
-                                    <PlusCircle className="w-4 h-4 mr-2" />
-                                    Form
-                                </Button>
-                                <div className="relative flex-1 max-w-sm">
-                                    <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-500" />
-                                    <Input
-                                        placeholder="Search by Indent, Item, Vendor, PO, Invoice..."
-                                        value={searchTerm}
-                                        onChange={(e) => setSearchTerm(e.target.value)}
-                                        className="pl-9 bg-white border-slate-200 focus:ring-amber-500 focus:border-amber-500"
-                                    />
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-                        <TabsList className="bg-indigo-50/50 p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-indigo-100/50 w-[420px] shadow-2xs">
+        <div className="h-full flex flex-col p-2 sm:p-4 gap-2 bg-[#f8fafc] overflow-hidden">
+            <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as any)} className="w-full flex-1 flex flex-col min-h-0 gap-2">
+                <div className="shrink-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <TabsList className="bg-indigo-50/50 p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-indigo-100/50 w-full sm:w-auto shadow-2xs">
                             <TabsTrigger
                                 value="pending"
-                                className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
+                                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
                             >
-                                <ClipboardList className="w-5 h-5 opacity-80" />
+                                <ClipboardList className="w-5 h-5 opacity-80 shrink-0" />
                                 <div className="flex flex-col items-start leading-none gap-1 text-left">
                                     <span className="font-bold">Pending</span>
-                                    <span className="text-[10px] opacity-70">Awaiting serials</span>
                                 </div>
                                 <Badge variant="secondary" className={cn(
                                     "px-2.5 py-0.5 font-extrabold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
@@ -1355,17 +1373,16 @@ export default function SerialGeneration() {
                                         ? "bg-white text-red-600 shadow-xs"
                                         : "bg-red-100 text-red-700"
                                 )}>
-                                    {pending.length}
+                                    {pendingCount}
                                 </Badge>
                             </TabsTrigger>
                             <TabsTrigger
                                 value="history"
-                                className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
+                                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
                             >
-                                <History className="w-5 h-5 opacity-80" />
+                                <History className="w-5 h-5 opacity-80 shrink-0" />
                                 <div className="flex flex-col items-start leading-none gap-1 text-left">
                                     <span className="font-bold">History</span>
-                                    <span className="text-[10px] opacity-70 font-medium">Completed serials</span>
                                 </div>
                                 <Badge variant="secondary" className={cn(
                                     "px-2.5 py-0.5 font-bold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
@@ -1373,89 +1390,202 @@ export default function SerialGeneration() {
                                         ? "bg-white text-emerald-600 shadow-xs"
                                         : "bg-green-100 text-green-800"
                                 )}>
-                                    {history.length}
+                                    {historyCount}
                                 </Badge>
                             </TabsTrigger>
                         </TabsList>
 
-                        <div className="flex items-center gap-3 shrink-0">
-                            <span className="text-sm font-semibold text-slate-700">Indent Wise Filter:</span>
-                            <Select value={indentFilter} onValueChange={(val) => setIndentFilter(val as any)}>
-                                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
-                                    <SelectValue placeholder="No Filter" />
-                                </SelectTrigger>
-                                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
-                                    <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
-                                    <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
-                                    <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
-                                </SelectContent>
-                            </Select>
+                        <div className="relative w-full sm:flex-1 sm:min-w-[200px] sm:max-w-sm">
+                            <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-500" />
+                            <Input
+                                placeholder="Search by Indent, Item, Vendor, PO, Invoice..."
+                                value={searchTerm}
+                                onChange={(e) => setSearchTerm(e.target.value)}
+                                className="h-9 pl-9 bg-card border-input focus:ring-ring focus:border-ring"
+                            />
                         </div>
 
-                        <div className="flex items-center gap-3 shrink-0">
-                            <span className="text-sm font-semibold text-slate-700">Location:</span>
-                            <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
-                                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
-                                    <SelectValue placeholder="All Locations" />
-                                </SelectTrigger>
-                                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
-                                    <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
-                                    {warehouseOptions.map((loc) => (
-                                        <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
-                                    ))}
-                                </SelectContent>
-                            </Select>
+                        <button
+                            type="button"
+                            onClick={() => setFilterDialogOpen(true)}
+                            className="inline-flex h-9 shrink-0 items-center gap-2 rounded-md border border-input bg-card px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
+                        >
+                            <SlidersHorizontal className="h-4 w-4" />
+                            Filters
+                            {activeFilterCount > 0 && (
+                                <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">{activeFilterCount}</span>
+                            )}
+                        </button>
+
+                        <div className="flex items-center flex-wrap gap-2 w-full sm:w-auto sm:ml-auto">
+                            {selectedPendingIds.size > 0 && (
+                                <Button
+                                    onClick={() => {
+                                        const selectedRecs = Array.from(selectedRecordsMap.values());
+                                        openForm(selectedRecs);
+                                    }}
+                                    className="h-9 px-3 bg-primary hover:bg-primary/90 text-primary-foreground font-medium transition-colors"
+                                >
+                                    Generate Serials ({selectedPendingIds.size} selected)
+                                </Button>
+                            )}
+                            <Button
+                                onClick={() => setDirectFormOpen(true)}
+                                variant="outline"
+                                className="h-9 px-3 gap-1.5 border-input bg-card hover:bg-accent font-medium transition-colors"
+                            >
+                                <PlusCircle className="w-4 h-4" />
+                                Form
+                            </Button>
                         </div>
                     </div>
                 </div>
 
-                {isLoading ? (
-                    <div className="flex flex-col items-center justify-center py-24 text-gray-500">
-                        <Loader2 className="w-8 h-8 animate-spin mb-4 text-black" />
-                        <p className="text-lg animate-pulse text-black font-medium">Loading records...</p>
-                    </div>
-                ) : (
-                    <>
-                        <TabsContent value="pending" className="mt-0 outline-none">
-                            {pending.length === 0 ? (
-                                <div className="text-center py-12 text-gray-500">
-                                    <ShieldAlert className="w-10 h-10 mx-auto mb-3 text-gray-300" />
-                                    <p className="text-lg text-black">No pending Serial Generation entries</p>
-                                </div>
-                            ) : (
-                                <SerialGenerationPending
-                                    pendingGroups={pendingGroups}
-                                    selectedPendingIds={selectedPendingIds}
-                                    expandedInvoices={expandedInvoices}
-                                    toggleInvoiceExpanded={toggleInvoiceExpanded}
-                                    handleCheckboxChange={handleCheckboxChange}
-                                    openForm={openForm}
-                                    PENDING_COLUMNS={PENDING_COLUMNS}
-                                    renderCell={renderCell}
-                                    formatDateDash={formatDateDash}
-                                />
-                            )}
-                        </TabsContent>
+                {filterDialogOpen && (
+                    <div
+                        className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40 p-4"
+                        onClick={() => setFilterDialogOpen(false)}
+                    >
+                        <div
+                            role="dialog"
+                            aria-modal="true"
+                            aria-label="Filters"
+                            className="flex max-h-[90vh] w-full max-w-md flex-col rounded-xl bg-white shadow-xl"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="flex items-center justify-between border-b px-5 py-3.5">
+                                <h2 className="text-lg font-semibold text-slate-900">Filters</h2>
+                                <button
+                                    type="button"
+                                    onClick={() => setFilterDialogOpen(false)}
+                                    className="rounded-md p-1 text-muted-foreground hover:bg-accent"
+                                    aria-label="Close"
+                                >
+                                    <X className="h-4 w-4" />
+                                </button>
+                            </div>
 
-                        <TabsContent value="history" className="mt-0 outline-none">
-                            {history.length === 0 ? (
-                                <div className="text-center py-12 text-gray-500">
-                                    <ShieldAlert className="w-10 h-10 mx-auto mb-3 text-gray-300" />
-                                    <p className="text-lg text-black">No completed Serial Generation entries</p>
+                            <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+                                <div className="space-y-1.5">
+                                    <label className="text-sm font-semibold text-slate-700">Indent Wise Filter</label>
+                                    <Select value={indentFilter} onValueChange={(val) => setIndentFilter(val as any)}>
+                                        <SelectTrigger className="w-full bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                                            <SelectValue placeholder="No Filter" />
+                                        </SelectTrigger>
+                                        <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                                            <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
+                                            <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
+                                            <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
+                                        </SelectContent>
+                                    </Select>
                                 </div>
-                            ) : (
-                                <SerialGenerationHistory
-                                    history={history}
-                                    HISTORY_COLUMNS={HISTORY_COLUMNS}
-                                    openHistoryDetails={openHistoryDetails}
-                                    handleDownloadAllPDF={handleDownloadAllPDF}
-                                    pdfGeneratingId={pdfGeneratingId}
-                                    renderCell={renderCell}
-                                />
-                            )}
-                        </TabsContent>
-                    </>
+
+                                <div className="space-y-1.5">
+                                    <label className="text-sm font-semibold text-slate-700">Location</label>
+                                    <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                                        <SelectTrigger className="w-full bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                                            <SelectValue placeholder="All Locations" />
+                                        </SelectTrigger>
+                                        <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
+                                            <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                                            {warehouseOptions.map((loc) => (
+                                                <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                                            ))}
+                                        </SelectContent>
+                                    </Select>
+                                </div>
+                            </div>
+
+                            <div className="flex items-center justify-between border-t px-5 py-3">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setIndentFilter("no_filter" as any);
+                                        setLocationFilter("All");
+                                    }}
+                                    className="text-sm font-medium text-slate-600 hover:text-slate-900"
+                                >
+                                    Clear All
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setFilterDialogOpen(false)}
+                                    className="h-9 rounded-md bg-primary px-5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+                                >
+                                    Done
+                                </button>
+                            </div>
+                        </div>
+                    </div>
                 )}
+
+                <div className="flex-1 min-h-0">
+                    {!hasLoadedOnce && tabLoading ? (
+                        <div className="flex flex-col items-center justify-center py-24 text-gray-500">
+                            <Loader2 className="w-8 h-8 animate-spin mb-4 text-black" />
+                            <p className="text-lg animate-pulse text-black font-medium">Loading records...</p>
+                        </div>
+                    ) : (
+                        <>
+                            <TabsContent value="pending" className="mt-0 outline-none h-full">
+                                {pendingTotal === 0 && !tabLoading ? (
+                                    <div className="text-center py-12 text-gray-500">
+                                        <ShieldAlert className="w-10 h-10 mx-auto mb-3 text-gray-300" />
+                                        <p className="text-lg text-black">No pending Serial Generation entries</p>
+                                    </div>
+                                ) : (
+                                    <SerialGenerationPending
+                                        pendingGroups={pendingGroups}
+                                        selectedPendingIds={selectedPendingIds}
+                                        expandedInvoices={expandedInvoices}
+                                        toggleInvoiceExpanded={toggleInvoiceExpanded}
+                                        handleCheckboxChange={handleCheckboxChange}
+                                        openForm={openForm}
+                                        PENDING_COLUMNS={PENDING_COLUMNS}
+                                        renderCell={renderCell}
+                                        formatDateDash={formatDateDash}
+                                        fillHeight
+                                        server={{
+                                            page: pendingPage,
+                                            pageSize: pendingPageSize,
+                                            totalCount: pendingTotal,
+                                            onPageChange: setPendingPage,
+                                            onPageSizeChange: (s: number) => { setPendingPageSize(s); setPendingPage(1); },
+                                            loading: tabLoading && activeTab === "pending",
+                                        }}
+                                    />
+                                )}
+                            </TabsContent>
+
+                            <TabsContent value="history" className="mt-0 outline-none h-full">
+                                {historyTotal === 0 && !tabLoading ? (
+                                    <div className="text-center py-12 text-gray-500">
+                                        <ShieldAlert className="w-10 h-10 mx-auto mb-3 text-gray-300" />
+                                        <p className="text-lg text-black">No completed Serial Generation entries</p>
+                                    </div>
+                                ) : (
+                                    <SerialGenerationHistory
+                                        history={historyRows}
+                                        HISTORY_COLUMNS={HISTORY_COLUMNS}
+                                        openHistoryDetails={openHistoryDetails}
+                                        handleDownloadAllPDF={handleDownloadAllPDF}
+                                        pdfGeneratingId={pdfGeneratingId}
+                                        renderCell={renderCell}
+                                        fillHeight
+                                        server={{
+                                            page: historyPage,
+                                            pageSize: historyPageSize,
+                                            totalCount: historyTotal,
+                                            onPageChange: setHistoryPage,
+                                            onPageSizeChange: (s: number) => { setHistoryPageSize(s); setHistoryPage(1); },
+                                            loading: tabLoading && activeTab === "history",
+                                        }}
+                                    />
+                                )}
+                            </TabsContent>
+                        </>
+                    )}
+                </div>
             </Tabs>
 
             <Dialog open={open} onOpenChange={setOpen}>

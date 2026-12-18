@@ -1,9 +1,10 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
+import Image from "next/image";
 import { Button } from "@/components/ui/button";
 import {
-  Menu, X, LogOut, LayoutDashboard, ChevronRight
+  Menu, X, LogOut, LayoutDashboard, ChevronRight, ChevronsLeft, ChevronsRight
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import Link from "next/link";
@@ -13,11 +14,36 @@ import { SIDEBAR_COUNTS_INVALIDATED_EVENT } from "@/lib/sidebar-events";
 
 export default function Sidebar() {
   const [isOpen, setIsOpen] = useState(false);
-  const { pageAccess, fullName, role, records, logout } = useAuth();
+  const { pageAccess, role, records, logout } = useAuth();
   const pathname = usePathname();
   // Auto-expanded whenever a Master sub-page is open (e.g. on a hard refresh landing
   // directly on /stages/master/items), same as SSS/LTO's Master nav group.
   const [masterExpanded, setMasterExpanded] = useState(() => pathname?.startsWith("/stages/master") ?? false);
+  // Desktop collapse-to-rail, persisted — same pattern as LTO's sidebar.
+  const [collapsed, setCollapsed] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem("pfms-sidebar-collapsed") === "true";
+  });
+  // Temporarily re-expands a collapsed rail on hover (desktop pointer devices only).
+  const [peek, setPeek] = useState(false);
+  const peekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const railOnly = collapsed && !peek;
+
+  useEffect(() => {
+    window.localStorage.setItem("pfms-sidebar-collapsed", String(collapsed));
+  }, [collapsed]);
+
+  const handleSidebarMouseEnter = () => {
+    if (!collapsed) return;
+    if (!window.matchMedia("(hover: hover) and (min-width: 1024px)").matches) return;
+    if (peekTimerRef.current) clearTimeout(peekTimerRef.current);
+    setPeek(true);
+  };
+  const handleSidebarMouseLeave = () => {
+    if (!collapsed) return;
+    peekTimerRef.current = setTimeout(() => setPeek(false), 150);
+  };
+
   const [counts, setCounts] = useState<Record<string, number>>({});
   // True while a counts fetch is in flight — lets an invalidation event skip
   // starting a duplicate request if one is already pending.
@@ -124,7 +150,10 @@ export default function Sidebar() {
   return (
     <>
       {/* Mobile top bar */}
-      <div className="lg:hidden fixed top-0 left-0 right-0 z-40 flex items-center justify-between px-4 py-3 bg-sidebar border-b border-sidebar-border">
+      <div
+        className="lg:hidden fixed top-0 left-0 right-0 z-40 flex items-center justify-between px-4 py-3 bg-sidebar border-b border-sidebar-border shadow-[inset_0_2px_0_0_var(--sidebar-lime)]"
+        style={{ fontFamily: "var(--font-inter)" }}
+      >
         <h1 className="text-lg font-semibold text-sidebar-foreground">
           Purchase Workflow
         </h1>
@@ -139,27 +168,37 @@ export default function Sidebar() {
 
       {/* Sidebar */}
       <aside
-        className={`fixed lg:static top-0 left-0 h-full lg:h-auto w-64 bg-sidebar border-r border-sidebar-border transform transition-transform duration-300 ease-in-out z-40 
-        ${isOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"}`}
+        onMouseEnter={handleSidebarMouseEnter}
+        onMouseLeave={handleSidebarMouseLeave}
+        style={{ fontFamily: "var(--font-inter)" }}
+        className={`fixed lg:static top-0 left-0 h-full lg:h-auto bg-sidebar border-r border-sidebar-border transform transition-all duration-300 ease-in-out z-40 flex flex-col
+        ${isOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"}
+        ${railOnly ? "w-64 lg:w-16" : "w-64"}`}
       >
-        <div className="p-4 overflow-y-auto h-full scrollbar-hide">
-          <div className="hidden lg:block">
-            <h1 className="text-xl font-bold text-sidebar-foreground mb-6">
-              Purchase Workflow
-            </h1>
-          </div>
+        {/* Sidebar header — fixed, never scrolls */}
+        <div className={`hidden lg:flex h-14 shrink-0 items-center gap-2.5 px-4 border-b border-sidebar-border ${railOnly ? "justify-center px-2" : ""}`}>
+          <Image src="/divine-logo.svg" alt="" width={29} height={29} className="shrink-0 h-[29px] w-auto" />
+          {!railOnly && (
+            <div className="min-w-0 leading-tight">
+              <p className="text-lg font-semibold text-sidebar-foreground truncate">Purchase Workflow</p>
+              <p className="text-xs text-muted-foreground truncate">Divine Empire Pvt. Ltd.</p>
+            </div>
+          )}
+        </div>
 
+        {/* Scrollable nav list — only this area scrolls */}
+        <div className="px-2 py-2 overflow-y-auto overflow-x-hidden flex-1 scrollbar-hide flex flex-col">
           {/* Dashboard Button */}
           {showDashboard && (
             <Button
               variant={pathname === "/" ? "default" : "ghost"}
-              className="w-full justify-start mb-4"
+              className={`w-full mb-4 ${pathname === "/" ? "bg-sidebar-primary text-sidebar-primary-foreground hover:bg-sidebar-primary/90" : ""} ${railOnly ? "justify-center px-0" : "justify-start"}`}
               asChild
               onClick={() => setIsOpen(false)}
             >
-              <Link href="/">
-                <LayoutDashboard className="w-5 h-5 mr-3" />
-                Dashboard
+              <Link href="/" title="Dashboard">
+                <LayoutDashboard className={`w-5 h-5 flex-shrink-0 ${railOnly ? "" : "mr-3"}`} />
+                {!railOnly && "Dashboard"}
               </Link>
             </Button>
           )}
@@ -179,17 +218,25 @@ export default function Sidebar() {
                   <div key={stage.num}>
                     <Button
                       variant={masterActive && !masterExpanded ? "default" : "ghost"}
-                      className="w-full justify-start text-sm transition-colors duration-200"
-                      onClick={() => setMasterExpanded((v) => !v)}
+                      className={`w-full text-sm transition-colors duration-200 ${masterActive && !masterExpanded ? "bg-sidebar-primary text-sidebar-primary-foreground hover:bg-sidebar-primary/90" : ""} ${railOnly ? "justify-center px-0" : "justify-start"}`}
+                      title="Master"
+                      onClick={() => {
+                        if (railOnly) setCollapsed(false);
+                        setMasterExpanded((v) => !v);
+                      }}
                       aria-expanded={masterExpanded}
                     >
-                      <Icon className="w-5 h-5 mr-3 flex-shrink-0" />
-                      <span className="truncate flex-grow text-left">{stage.name}</span>
-                      <ChevronRight
-                        className={`w-4 h-4 flex-shrink-0 transition-transform duration-200 ${masterExpanded ? "rotate-90" : ""}`}
-                      />
+                      <Icon className={`w-5 h-5 flex-shrink-0 ${railOnly ? "" : "mr-3"}`} />
+                      {!railOnly && (
+                        <>
+                          <span className="truncate flex-grow text-left">{stage.name}</span>
+                          <ChevronRight
+                            className={`w-4 h-4 flex-shrink-0 transition-transform duration-200 ${masterExpanded ? "rotate-90" : ""}`}
+                          />
+                        </>
+                      )}
                     </Button>
-                    {masterExpanded && (
+                    {masterExpanded && !railOnly && (
                       <div className="mt-1 ml-4 space-y-0.5 border-l border-sidebar-border pl-3">
                         {MASTER_SUB_STAGES.map((sub) => {
                           const subPath = `${stagePath}/${sub.slug}`;
@@ -201,12 +248,12 @@ export default function Sidebar() {
                               onClick={() => setIsOpen(false)}
                               className={`relative flex items-center gap-2 rounded-md px-3 py-1.5 text-sm transition-colors duration-200 ${
                                 subActive
-                                  ? "bg-accent text-accent-foreground font-medium"
-                                  : "text-sidebar-foreground/80 hover:bg-accent/50 hover:text-accent-foreground"
+                                  ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
+                                  : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50 hover:text-sidebar-accent-foreground"
                               }`}
                             >
                               {subActive && (
-                                <span className="absolute -left-[13px] h-1.5 w-1.5 rounded-full bg-primary" />
+                                <span className="absolute -left-[13px] h-1.5 w-1.5 rounded-full bg-sidebar-lime" />
                               )}
                               <span className="truncate">{sub.name}</span>
                             </Link>
@@ -218,21 +265,23 @@ export default function Sidebar() {
                 );
               }
 
+              const stageActive = isActive(stagePath);
               return (
                 <Button
                   key={stage.num}
-                  variant={isActive(stagePath) ? "default" : "ghost"}
-                  className="w-full justify-start text-sm transition-colors duration-200"
+                  variant={stageActive ? "default" : "ghost"}
+                  className={`relative w-full text-sm transition-colors duration-200 ${stageActive ? "bg-sidebar-primary text-sidebar-primary-foreground hover:bg-sidebar-primary/90 before:content-[''] before:absolute before:left-0 before:top-1/2 before:-translate-y-1/2 before:h-5 before:w-0.5 before:bg-sidebar-lime before:rounded-r" : ""} ${railOnly ? "justify-center px-0" : "justify-start"}`}
                   asChild
                   onClick={() => setIsOpen(false)}
+                  title={railOnly ? stage.name : undefined}
                 >
                   <Link href={stagePath} className="flex items-center w-full">
-                    <Icon className="w-5 h-5 mr-3 flex-shrink-0" />
-                    <span className="truncate flex-grow text-left">{stage.name}</span>
-                    {count > 0 && (
-                      <span className={`ml-auto text-[10px] rounded-full px-2 py-0.5 font-bold leading-none min-w-[20px] text-center flex-shrink-0 transition-all ${isActive(stagePath)
-                          ? "bg-white text-slate-900 shadow-sm"
-                          : "bg-blue-500 text-white shadow-sm"
+                    <Icon className={`w-5 h-5 flex-shrink-0 ${railOnly ? "" : "mr-3"}`} />
+                    {!railOnly && <span className="truncate flex-grow text-left">{stage.name}</span>}
+                    {count > 0 && !railOnly && (
+                      <span className={`ml-auto text-[10px] rounded-full px-2 py-0.5 font-bold leading-none min-w-[20px] text-center flex-shrink-0 transition-all ${stageActive
+                          ? "bg-white text-sidebar-primary shadow-sm"
+                          : "bg-sidebar-primary text-white shadow-sm"
                         }`}>
                         {count}
                       </span>
@@ -242,25 +291,29 @@ export default function Sidebar() {
               );
             })}
           </div>
+        </div>
 
-          {/* User Info & Logout */}
-          <div className="mt-auto pt-6 border-t border-sidebar-border">
-            <div className="px-3 py-2 mb-3">
-              <p className="text-sm text-sidebar-foreground/80">
-                Logged in as:
-              </p>
-              <p className="font-medium truncate" title={fullName || "User"}>{fullName}</p>
-              <p className="text-xs text-muted-foreground mt-0.5">{role}</p>
-            </div>
-            <Button
-              variant="outline"
-              className="w-full justify-start text-sm border-sidebar-border hover:bg-destructive hover:text-destructive-foreground transition-colors duration-200"
-              onClick={handleLogout}
-            >
-              <LogOut className="w-4 h-4 mr-2" />
-              Logout
-            </Button>
-          </div>
+        {/* Sidebar footer — fixed, never scrolls: collapse toggle + logout */}
+        <div className="shrink-0 border-t border-sidebar-border p-2">
+          <button
+            type="button"
+            onClick={() => setCollapsed((v) => !v)}
+            aria-label={collapsed ? "Keep sidebar open" : "Collapse sidebar"}
+            title={collapsed ? "Keep sidebar open" : "Collapse sidebar"}
+            className={`hidden lg:flex h-9 w-full items-center gap-3 rounded-md px-3 text-sm text-muted-foreground transition-colors hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground ${railOnly ? "justify-center px-0" : ""}`}
+          >
+            {collapsed ? <ChevronsRight className="h-4 w-4 shrink-0" /> : <ChevronsLeft className="h-4 w-4 shrink-0" />}
+            {!railOnly && <span>{collapsed ? "Keep open" : "Collapse"}</span>}
+          </button>
+          <button
+            type="button"
+            onClick={handleLogout}
+            title={railOnly ? "Log out" : undefined}
+            className={`flex h-9 w-full items-center gap-3 rounded-md px-3 text-sm text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive ${railOnly ? "justify-center px-0" : ""}`}
+          >
+            <LogOut className="h-4 w-4 shrink-0" />
+            {!railOnly && <span>Log out</span>}
+          </button>
         </div>
       </aside>
 

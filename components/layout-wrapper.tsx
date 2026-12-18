@@ -2,6 +2,7 @@
 
 import { useAuth } from "@/lib/auth-context";
 import Sidebar from "@/components/sidebar";
+import GlobalNav from "@/components/global-nav";
 import Footer from "@/components/footer";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect } from "react";
@@ -58,14 +59,15 @@ export default function LayoutWrapper({ children }: { children: React.ReactNode 
     if (!isAuthenticated) return null;
 
     return (
-        <div className="flex flex-col h-screen bg-background">
-            <div className="flex flex-1 overflow-hidden">
-                <Sidebar />
-                <main className="flex-1 overflow-auto pt-16 lg:pt-0">
+        <div className="flex h-screen bg-background overflow-hidden">
+            <Sidebar />
+            <div className="flex flex-col flex-1 min-w-0 pt-16 lg:pt-0">
+                <GlobalNav />
+                <main className="flex-1 overflow-auto">
                     {children}
                 </main>
+                <Footer />
             </div>
-            <Footer />
         </div>
     );
 }

@@ -52,323 +52,338 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ success: true, serials: (serials || []).map(s => s.serialNo) });
     }
 
-    // 1. Fetch all material received records. Paginated in 1000-row pages —
-    // pfms_material-received has just crossed PostgREST's default 1000-row cap, and
-    // this query previously had no `.range()` (and no `.order()`, so the arbitrary
-    // first 1000 rows could silently exclude even the most recent ones) — same
-    // bypass pattern as app/api/dashboard/route.ts.
-    const receipts: any[] = [];
-    {
-      let page = 0;
-      const pageSize = 1000;
-      let hasMore = true;
-      while (hasMore) {
-        const { data: pageReceipts, error: receiptError }: any = await supabase
-          .from("pfms_material-received")
-          .select(`
-            *,
-            lift:pfms_lift!inner (
-              liftNo,
-              plannedSerialGen,
-              indent:pfms_indent_generation!inner (
-                indentNo,
-                itemName,
-                purchaser,
-                warehouseLocation,
-                negotiation:pfms_negotiation (
-                  selectedVendorName
-                ),
-                poEntry:pfms_po-entry (
-                  poNumber,
-                  poCopy
-                )
-              )
-            )
-          `)
-          .order("timestamp", { ascending: false })
-          .range(page * pageSize, (page + 1) * pageSize - 1);
-
-        if (receiptError) throw receiptError;
-        if (!pageReceipts || pageReceipts.length === 0) {
-          hasMore = false;
-        } else {
-          receipts.push(...pageReceipts);
-          hasMore = pageReceipts.length === pageSize;
-          page++;
-        }
-      }
+    const tab = request.nextUrl.searchParams.get("tab");
+    if (tab === "pending" || tab === "history") {
+      return await fetchTabPage(request, tab);
     }
 
-    // 2. Fetch all serial numbers using pagination to bypass PostgREST default limit
-    const serials: any[] = [];
-    let page = 0;
-    const pageSize = 1000;
-    let hasMore = true;
-    while (hasMore) {
-      const { data: pageSerials, error: pageError } = await supabase
-        .from("pfms_serial-number")
-        .select("*")
-        .range(page * pageSize, (page + 1) * pageSize - 1);
-
-      if (pageError) throw pageError;
-      if (!pageSerials || pageSerials.length === 0) {
-        hasMore = false;
-      } else {
-        serials.push(...pageSerials);
-        if (pageSerials.length < pageSize) {
-          hasMore = false;
-        } else {
-          page++;
-        }
-      }
+    if (request.nextUrl.searchParams.get("counts") === "true") {
+      return await fetchTabCounts(request);
     }
 
-    // 3. Fetch item codes using pagination to bypass PostgREST default limit. Source:
-    // lto_items (shared item catalog — see utils/supabase/lto-server.ts), not
-    // pfms_item_master.
-    const itemsMaster: any[] = [];
-    {
-      let itemPage = 0;
-      let itemHasMore = true;
-      while (itemHasMore) {
-        const { data: pageItems, error: itemPageError } = await ltoSupabase
-          .from("lto_items")
-          .select("item_code, item_name")
-          .range(itemPage * pageSize, (itemPage + 1) * pageSize - 1);
-
-        if (itemPageError) throw itemPageError;
-        if (!pageItems || pageItems.length === 0) {
-          itemHasMore = false;
-        } else {
-          itemsMaster.push(...pageItems);
-          if (pageItems.length < pageSize) {
-            itemHasMore = false;
-          } else {
-            itemPage++;
-          }
-        }
-      }
-    }
-
-    // 4. Fetch vendor codes
-    const { data: vendorsMaster } = await supabase
-      .from("pfms_vendor-master")
-      .select('"Vendor Code", "Vendor List"');
-
-    // Group serials by liftNo
-    const serialsByLift = new Map<string, any[]>();
-    for (const s of (serials || [])) {
-      const list = serialsByLift.get(s.liftNo) || [];
-      list.push(s);
-      serialsByLift.set(s.liftNo, list);
-    }
-
-    // Serial Generation no longer waits on Material Testing/Repair Process to resolve QC —
-    // a lift becomes eligible as soon as Material Received is recorded, regardless of
-    // qcRequired. We still read the ledger (where it exists) purely to report how much of
-    // the lift's qty has been QC-passed so far; it no longer gates pending/history inclusion.
-    // NOTE: removing this gate also removes the only practical guard against generating more
-    // serials than have actually passed QC for qcRequired="yes" lifts — see plannedCalculator/
-    // serial-generation POST handler, which performs no quantity validation of its own.
-    const { data: ledgerRows, error: ledgerError } = await supabase
-      .from("pfms_lift_qc_resolution")
-      .select("liftNo, passedQty, repairedQty, isFullyResolved, releasedAt");
-    if (ledgerError) throw ledgerError;
-    const ledgerMap = new Map((ledgerRows || []).map((l: any) => [l.liftNo, l]));
-
-    const pending: any[] = [];
-    const history: any[] = [];
-
-    for (const receipt of (receipts || [])) {
-      const lift = receipt.lift || {};
-      const indent = lift.indent || {};
-      const negotiation = Array.isArray(indent.negotiation) ? (indent.negotiation[0] || {}) : (indent.negotiation || {});
-      const poEntry = Array.isArray(indent.poEntry) ? (indent.poEntry[0] || {}) : (indent.poEntry || {});
-
-      const liftNo = lift.liftNo;
-      const liftSerials = serialsByLift.get(liftNo) || [];
-
-      // readyQty is informational only now. For QC-required lifts still mid-QC, it reflects
-      // however much has passed/been repaired so far (0 if QC hasn't started); it no longer
-      // blocks the lift from appearing here.
-      let readyQty = receipt.receivedQty || 0;
-      if (receipt.qcRequired === "yes") {
-        const ledger: any = ledgerMap.get(liftNo);
-        readyQty = ledger ? (ledger.passedQty || 0) + (ledger.repairedQty || 0) : 0;
-      }
-
-      const record = {
-        id: `${indent.indentNo || ""}_${liftNo || ""}`,
-        raIndex: null,
-        data: {
-          indentNo: indent.indentNo || "",
-          liftNo: liftNo || "",
-          vendorName: negotiation.selectedVendorName || "-",
-          poNumber: poEntry.poNumber || "-",
-          itemName: indent.itemName || "",
-          receivedQty: receipt.receivedQty || 0,
-          readyQty: readyQty,
-          invoiceDate: receipt.invoiceDate || "",
-          invoiceNo: receipt.invoiceNumber || "",
-          invoiceCopy: receipt.billAttachment || "",
-          poCopy: poEntry.poCopy || "",
-          warrantyExpiry: receipt.warrantyExpiry || "",
-          productExpiry: receipt.productExpiryDate || "",
-          planned: lift.plannedSerialGen || "",
-          actual: liftSerials.length > 0 ? liftSerials[0].timestamp : null,
-          serials: liftSerials.map(s => ({
-            serialNo: s.serialNo,
-            qrLink: s.qrLink
-          })),
-          purchaser: indent.purchaser || null,
-          warehouseLocation: indent.warehouseLocation || "",
-        }
-      };
-
-      if (liftSerials.length > 0) {
-        history.push(record);
-      } else {
-        pending.push(record);
-      }
-    }
-
-    // 5. Fetch direct serial numbers from pfms_direct_serial_numbers and group by batchId
-    const { data: directSerials, error: directErr } = await supabase
-      .from("pfms_direct_serial_numbers")
-      .select("*")
-      .order("createdAt", { ascending: false });
-
-    if (!directErr && directSerials && directSerials.length > 0) {
-      const groupedDirectMap = new Map<string, any[]>();
-      for (const ds of directSerials) {
-        const key = ds.batchId || ds.id;
-        const list = groupedDirectMap.get(key) || [];
-        list.push(ds);
-        groupedDirectMap.set(key, list);
-      }
-
-      for (const [batchId, items] of groupedDirectMap.entries()) {
-        const first = items[0];
-        history.push({
-          id: `direct_${batchId}`,
-          raIndex: null,
-          isDirect: true,
-          data: {
-            indentNo: "DIRECT",
-            liftNo: "-",
-            vendorName: first.vendorName || "-",
-            poNumber: "-",
-            itemName: first.itemName || "",
-            receivedQty: items.length,
-            invoiceDate: first.invoiceDate || "",
-            invoiceNo: "Direct",
-            invoiceCopy: "-",
-            poCopy: "-",
-            warrantyExpiry: first.warrantyExpiry || "",
-            productExpiry: first.productExpiry || "",
-            planned: "-",
-            actual: first.timestamp || first.createdAt || null,
-            serials: items.map(s => ({
-              serialNo: s.serialNo,
-              qrLink: s.qrLink
-            }))
-          }
-        });
-      }
-    }
-
-    const itemCodeMap: Record<string, string> = {};
-    (itemsMaster || []).forEach((row: any) => {
-      const name = row.item_name?.trim();
-      const code = row.item_code?.trim();
-      if (name && code) itemCodeMap[name] = code;
-    });
-
-    const vendorCodeMap: Record<string, string> = {};
-    const validMasters = (vendorsMaster || []).filter(
-      (m: any) => m["Vendor Code"] && m["Vendor Code"] !== "null" && m["Vendor Code"] !== ""
-    );
-
-    // Populate exact matches
-    validMasters.forEach((row: any) => {
-      const name = row["Vendor List"]?.trim();
-      const code = row["Vendor Code"]?.trim();
-      if (name && code) vendorCodeMap[name] = code;
-    });
-
-    // Helper functions for name cleaning and matching
-    const cleanName = (name: string) => {
-      if (!name) return "";
-      return name
-        .toLowerCase()
-        .replace(/[^a-z0-9]/g, "")
-        .replace(/\b(ms|limited|ltd|pvt|co|company|private)\b/g, "")
-        .trim();
-    };
-
-    const findBestMatch = (negName: string) => {
-      const nameLower = negName.trim().toLowerCase();
-      
-      let best = validMasters.find((m: any) => m["Vendor List"]?.trim().toLowerCase() === nameLower);
-      if (best) return best;
-
-      const cleanNeg = cleanName(negName);
-      if (!cleanNeg) return null;
-
-      best = validMasters.find((m: any) => cleanName(m["Vendor List"]) === cleanNeg);
-      if (best) return best;
-
-      if (cleanNeg.length >= 6) {
-        best = validMasters.find((m: any) => {
-          const cleanMaster = cleanName(m["Vendor List"]);
-          return cleanMaster && cleanMaster.length >= 6 && 
-                 (cleanMaster.includes(cleanNeg) || cleanNeg.includes(cleanMaster));
-        });
-        if (best) return best;
-      }
-
-      best = validMasters.find((m: any) => {
-        const cleanMaster = cleanName(m["Vendor List"]);
-        if (!cleanMaster || cleanMaster.length < 8 || cleanNeg.length < 8) return false;
-        return cleanMaster.substring(0, 8) === cleanNeg.substring(0, 8);
-      });
-
-      return best || null;
-    };
-
-    for (const receipt of (receipts || [])) {
-      const lift = receipt.lift || {};
-      const indent = lift.indent || {};
-      const negotiation = Array.isArray(indent.negotiation) ? (indent.negotiation[0] || {}) : (indent.negotiation || {});
-      const vendorName = negotiation.selectedVendorName;
-      if (vendorName && !vendorCodeMap[vendorName]) {
-        const match = findBestMatch(vendorName);
-        if (match) {
-          vendorCodeMap[vendorName] = match["Vendor Code"].trim();
-        }
-      }
-    }
-
-    // Fetch cancellations
-    const { data: cancelledList } = await supabase
-      .from("pfms_order-cancellation")
-      .select("indentNo");
-    const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-    const filteredPending = pending.filter((row: any) => !cancelledNos.has(row.data.indentNo));
-
-    return NextResponse.json({
-      success: true,
-      pending: filteredPending,
-      history,
-      itemCodeMap,
-      vendorCodeMap
-    });
+    // No recognized query shape.
+    return NextResponse.json({ success: false, error: "Missing tab/prefix/liftNo parameter" }, { status: 400 });
 
   } catch (error: any) {
     console.error("Error in serial-generation GET:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
   }
+}
+
+// Name cleaning + fuzzy match used to backfill pfms_vendor-master codes when a negotiation's
+// selectedVendorName doesn't match the master list exactly (abbreviations, punctuation, etc).
+function cleanVendorName(name: string) {
+  if (!name) return "";
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "")
+    .replace(/\b(ms|limited|ltd|pvt|co|company|private)\b/g, "")
+    .trim();
+}
+
+function findBestVendorMatch(negName: string, validMasters: any[]) {
+  const nameLower = negName.trim().toLowerCase();
+
+  let best = validMasters.find((m: any) => m["Vendor List"]?.trim().toLowerCase() === nameLower);
+  if (best) return best;
+
+  const cleanNeg = cleanVendorName(negName);
+  if (!cleanNeg) return null;
+
+  best = validMasters.find((m: any) => cleanVendorName(m["Vendor List"]) === cleanNeg);
+  if (best) return best;
+
+  if (cleanNeg.length >= 6) {
+    best = validMasters.find((m: any) => {
+      const cleanMaster = cleanVendorName(m["Vendor List"]);
+      return cleanMaster && cleanMaster.length >= 6 &&
+        (cleanMaster.includes(cleanNeg) || cleanNeg.includes(cleanMaster));
+    });
+    if (best) return best;
+  }
+
+  best = validMasters.find((m: any) => {
+    const cleanMaster = cleanVendorName(m["Vendor List"]);
+    if (!cleanMaster || cleanMaster.length < 8 || cleanNeg.length < 8) return false;
+    return cleanMaster.substring(0, 8) === cleanNeg.substring(0, 8);
+  });
+
+  return best || null;
+}
+
+// Shared filter set (purchaser visibility, location, search) applied to the feed view by both
+// fetchTabPage (actual rows) and fetchTabCounts (badge counts) — kept in one place so the two
+// can never drift out of sync with each other.
+function applyFeedFilters(query: any, params: URLSearchParams, tab: "pending" | "history") {
+  const search = (params.get("search") || "").trim();
+  const location = params.get("location") || "All";
+  const role = params.get("role") || "";
+  const records = params.get("records") || "";
+
+  query = query.eq("status", tab);
+
+  // Purchaser-based visibility — mirrors lib/utils.ts#canViewPurchaserRecord, now enforced
+  // server-side instead of filtering an already-downloaded full list client-side.
+  const access = (records || "ALL").trim().toUpperCase();
+  if (role.toUpperCase() !== "ADMIN" && access !== "ALL") {
+    query = query.ilike("purchaser", access);
+  }
+
+  if (location && location !== "All") {
+    query = query.eq("warehouseLocation", location);
+  }
+
+  // Strip characters that are structurally meaningful in PostgREST's `.or()` filter syntax
+  // (comma separates conditions, parens group them) so a search term can't break the filter.
+  const safeSearch = search.replace(/[(),]/g, "").trim();
+  if (safeSearch) {
+    const pattern = `%${safeSearch}%`;
+    query = query.or(
+      `indentNo.ilike.${pattern},itemName.ilike.${pattern},selectedVendorName.ilike.${pattern},poNumber.ilike.${pattern},invoiceNumber.ilike.${pattern}`
+    );
+  }
+
+  return query;
+}
+
+// Serial Generation's Pending/History tabs, server-paginated + server-searched against the
+// pfms_serial_generation_feed view (joins material-received/lift/indent/negotiation/po-entry,
+// classifies pending vs history by serial existence, and excludes cancelled indents — all in
+// SQL). Replaces the old "fetch every receipt + every serial + the full item/vendor catalogs,
+// then filter/paginate in memory" approach, which shipped the whole dataset (~4MB+) on every
+// load regardless of what the user actually needed to see.
+async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
+  const params = request.nextUrl.searchParams;
+  const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
+  const pageSize = Math.min(200, Math.max(1, parseInt(params.get("pageSize") || "25", 10) || 25));
+  const search = (params.get("search") || "").trim();
+  const safeSearch = search.replace(/[(),]/g, "").trim();
+  const indentFilter = params.get("indentFilter") || "no_filter";
+
+  // Direct (bypass-PO) serial batches live in a separate table with no liftNo/indentNo/purchaser,
+  // so they can't be part of the feed view's query/pagination. They're rare and small (a handful
+  // of batches), so we fetch+filter the whole set in memory and treat it as a virtual block placed
+  // before the view's rows in History's ordering — computed up front so the view's .range() can be
+  // offset to account for it, keeping totalCount and page boundaries consistent across every page
+  // (not just page 1).
+  let directGroups: { batchId: string; items: any[]; first: any }[] = [];
+  if (tab === "history") {
+    const { data: directSerials } = await supabase
+      .from("pfms_direct_serial_numbers")
+      .select("*")
+      .order("createdAt", { ascending: false });
+
+    const groupedDirectMap = new Map<string, any[]>();
+    for (const ds of (directSerials || [])) {
+      const key = ds.batchId || ds.id;
+      const list = groupedDirectMap.get(key) || [];
+      list.push(ds);
+      groupedDirectMap.set(key, list);
+    }
+
+    const lowerSearch = safeSearch.toLowerCase();
+    for (const [batchId, items] of groupedDirectMap.entries()) {
+      const first = items[0];
+      if (lowerSearch && !(first.itemName?.toLowerCase().includes(lowerSearch) || first.vendorName?.toLowerCase().includes(lowerSearch))) {
+        continue;
+      }
+      directGroups.push({ batchId, items, first });
+    }
+  }
+  const directTotal = directGroups.length;
+
+  const overallStart = (page - 1) * pageSize;
+  const overallEnd = page * pageSize; // exclusive
+  const directSlice = directGroups.slice(Math.max(0, overallStart), Math.max(0, overallEnd));
+  const viewStart = Math.max(0, overallStart - directTotal);
+  const viewEnd = Math.max(0, overallEnd - directTotal); // exclusive
+
+  let rows: any[] = [];
+  let viewTotalCount = 0;
+  if (viewEnd > viewStart) {
+    let query = applyFeedFilters(
+      supabase.from("pfms_serial_generation_feed").select("*", { count: "exact" }),
+      params,
+      tab
+    );
+    if (indentFilter === "decreasing") {
+      query = query.order("indent_num_sort", { ascending: false, nullsFirst: false }).order("indentNo", { ascending: false });
+    } else {
+      query = query.order("indent_num_sort", { ascending: true, nullsFirst: false }).order("indentNo", { ascending: true });
+    }
+    query = query.range(viewStart, viewEnd - 1);
+    const { data, error, count } = await query;
+    if (error) throw error;
+    rows = data || [];
+    viewTotalCount = count || 0;
+  } else {
+    // This page is entirely within the direct-batches block — still need the view's total count.
+    const countQuery = applyFeedFilters(
+      supabase.from("pfms_serial_generation_feed").select("*", { count: "exact", head: true }),
+      params,
+      tab
+    );
+    const { count, error } = await countQuery;
+    if (error) throw error;
+    viewTotalCount = count || 0;
+  }
+
+  const totalCount = directTotal + viewTotalCount;
+
+  const liftNos = Array.from(new Set(rows.map((r: any) => r.liftNo).filter(Boolean)));
+
+  const [{ data: pageSerials }, { data: ledgerRows }] = await Promise.all([
+    liftNos.length
+      ? supabase.from("pfms_serial-number").select("liftNo, serialNo, qrLink, timestamp").in("liftNo", liftNos)
+      : Promise.resolve({ data: [] as any[] }),
+    liftNos.length
+      ? supabase.from("pfms_lift_qc_resolution").select("liftNo, passedQty, repairedQty").in("liftNo", liftNos)
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
+
+  const serialsByLift = new Map<string, any[]>();
+  for (const s of (pageSerials || [])) {
+    const list = serialsByLift.get(s.liftNo) || [];
+    list.push(s);
+    serialsByLift.set(s.liftNo, list);
+  }
+  const ledgerMap = new Map((ledgerRows || []).map((l: any) => [l.liftNo, l]));
+
+  const pageRecords: any[] = directSlice.map(({ batchId, items, first }) => ({
+    id: `direct_${batchId}`,
+    raIndex: null,
+    isDirect: true,
+    data: {
+      indentNo: "DIRECT",
+      liftNo: "-",
+      vendorName: first.vendorName || "-",
+      poNumber: "-",
+      itemName: first.itemName || "",
+      receivedQty: items.length,
+      invoiceDate: first.invoiceDate || "",
+      invoiceNo: "Direct",
+      invoiceCopy: "-",
+      poCopy: "-",
+      warrantyExpiry: first.warrantyExpiry || "",
+      productExpiry: first.productExpiry || "",
+      planned: "-",
+      actual: first.timestamp || first.createdAt || null,
+      serials: items.map((s: any) => ({ serialNo: s.serialNo, qrLink: s.qrLink })),
+    },
+  }));
+
+  pageRecords.push(...rows.map((r: any) => {
+    const liftSerials = serialsByLift.get(r.liftNo) || [];
+    let readyQty = r.receivedQty || 0;
+    if (r.qcRequired === "yes") {
+      const ledger: any = ledgerMap.get(r.liftNo);
+      readyQty = ledger ? (ledger.passedQty || 0) + (ledger.repairedQty || 0) : 0;
+    }
+    return {
+      id: `${r.indentNo || ""}_${r.liftNo || ""}`,
+      raIndex: null,
+      data: {
+        indentNo: r.indentNo || "",
+        liftNo: r.liftNo || "",
+        vendorName: r.selectedVendorName || "-",
+        poNumber: r.poNumber || "-",
+        itemName: r.itemName || "",
+        receivedQty: r.receivedQty || 0,
+        readyQty,
+        invoiceDate: r.invoiceDate || "",
+        invoiceNo: r.invoiceNumber || "",
+        invoiceCopy: r.billAttachment || "",
+        poCopy: r.poCopy || "",
+        warrantyExpiry: r.receiptWarrantyExpiry || "",
+        productExpiry: r.productExpiryDate || "",
+        planned: r.plannedSerialGen || "",
+        actual: liftSerials.length > 0 ? liftSerials[0].timestamp : null,
+        serials: liftSerials.map((s: any) => ({ serialNo: s.serialNo, qrLink: s.qrLink })),
+        purchaser: r.purchaser || null,
+        warehouseLocation: r.warehouseLocation || "",
+      },
+    };
+  }));
+
+  // Item/vendor codes — only looked up for names actually present on this page, not the whole catalog.
+  const itemNames: string[] = Array.from(new Set(pageRecords.map((r: any) => r.data.itemName).filter(Boolean)));
+  const vendorNames: string[] = Array.from(new Set(pageRecords.map((r: any) => r.data.vendorName).filter((v: string) => v && v !== "-")));
+
+  const [{ data: itemsMaster }, { data: vendorsMaster }] = await Promise.all([
+    itemNames.length
+      ? ltoSupabase.from("lto_items").select("item_code, item_name").in("item_name", itemNames)
+      : Promise.resolve({ data: [] as any[] }),
+    vendorNames.length
+      ? supabase.from("pfms_vendor-master").select('"Vendor Code", "Vendor List"')
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
+
+  const itemCodeMap: Record<string, string> = {};
+  (itemsMaster || []).forEach((row: any) => {
+    const name = row.item_name?.trim();
+    const code = row.item_code?.trim();
+    if (name && code) itemCodeMap[name] = code;
+  });
+
+  const vendorCodeMap: Record<string, string> = {};
+  const validMasters = (vendorsMaster || []).filter(
+    (m: any) => m["Vendor Code"] && m["Vendor Code"] !== "null" && m["Vendor Code"] !== ""
+  );
+  validMasters.forEach((row: any) => {
+    const name = row["Vendor List"]?.trim();
+    const code = row["Vendor Code"]?.trim();
+    if (name && code) vendorCodeMap[name] = code;
+  });
+  for (const vendorName of vendorNames) {
+    if (!vendorCodeMap[vendorName]) {
+      const match = findBestVendorMatch(vendorName, validMasters);
+      if (match) vendorCodeMap[vendorName] = match["Vendor Code"].trim();
+    }
+  }
+
+  return NextResponse.json({
+    success: true,
+    rows: pageRecords,
+    totalCount,
+    itemCodeMap,
+    vendorCodeMap,
+  });
+}
+
+// Cheap, row-free counts for the Pending/History tab badges — respects the same search/location/
+// access filters as fetchTabPage so the badge numbers always match what paging through that tab
+// would actually show, without ever downloading the rows themselves.
+async function fetchTabCounts(request: NextRequest) {
+  const params = request.nextUrl.searchParams;
+
+  const [pendingRes, historyRes] = await Promise.all([
+    applyFeedFilters(
+      supabase.from("pfms_serial_generation_feed").select("*", { count: "exact", head: true }),
+      params,
+      "pending"
+    ),
+    applyFeedFilters(
+      supabase.from("pfms_serial_generation_feed").select("*", { count: "exact", head: true }),
+      params,
+      "history"
+    ),
+  ]);
+  if (pendingRes.error) throw pendingRes.error;
+  if (historyRes.error) throw historyRes.error;
+
+  let historyCount = historyRes.count || 0;
+  const search = (params.get("search") || "").trim().toLowerCase();
+  const { data: directSerials } = await supabase
+    .from("pfms_direct_serial_numbers")
+    .select("batchId, id, itemName, vendorName");
+  const batchIds = new Set<string>();
+  for (const ds of (directSerials || [])) {
+    if (search && !(ds.itemName?.toLowerCase().includes(search) || ds.vendorName?.toLowerCase().includes(search))) continue;
+    batchIds.add(ds.batchId || ds.id);
+  }
+  historyCount += batchIds.size;
+
+  return NextResponse.json({ success: true, pendingCount: pendingRes.count || 0, historyCount });
 }
 
 export async function POST(request: NextRequest) {

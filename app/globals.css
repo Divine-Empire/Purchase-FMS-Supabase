@@ -70,15 +70,18 @@
 
   --radius: 0.625rem;
 
-  /* Sidebar */
+  /* Sidebar — LTO brand palette (scoped to sidebar/nav/footer only, see CLAUDE.md batch-1 note) */
   --sidebar: hsl(0 0% 100%);
   --sidebar-foreground: hsl(222.2 47.4% 11.2%);
-  --sidebar-primary: hsl(222.2 47.4% 11.2%);
+  --sidebar-primary: hsl(207 69% 43%);
+  /* #2274B8 */
   --sidebar-primary-foreground: hsl(0 0% 100%);
-  --sidebar-accent: hsl(214.3 31.8% 95%);
-  --sidebar-accent-foreground: hsl(217.2 32.6% 17.5%);
-  --sidebar-border: hsl(214.3 31.8% 91.4%);
-  --sidebar-ring: hsl(217.2 32.6% 17.5%);
+  --sidebar-accent: hsl(207 70% 93%);
+  --sidebar-accent-foreground: hsl(207 69% 26%);
+  --sidebar-border: hsl(208 28% 87%);
+  --sidebar-ring: hsl(207 69% 43%);
+  --sidebar-lime: hsl(78 86% 43%);
+  /* #96CE10 */
 }
 
 /* Dark Theme */
@@ -178,6 +181,7 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-lime: var(--sidebar-lime);
 }
 
 @layer base {

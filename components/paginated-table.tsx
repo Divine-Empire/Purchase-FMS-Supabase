@@ -73,18 +73,18 @@ export default function PaginatedTable<T>({
   const pageItems = server ? items : items.slice(startIdx - 1, endIdx);
 
   return (
-    <div className={`border rounded-lg bg-white overflow-hidden ${fillHeight ? "h-full flex flex-col" : ""}`}>
+    <div className={`border border-border rounded-lg bg-card overflow-hidden ${fillHeight ? "h-full flex flex-col" : ""}`}>
       <div
         className={fillHeight ? "flex-1 min-h-0 overflow-auto relative" : "overflow-auto relative"}
         style={fillHeight ? undefined : { maxHeight: maxBodyHeight }}
       >
         {server?.loading && (
-          <div className="absolute inset-0 z-40 flex items-start justify-center bg-white/60 pt-10">
-            <Loader2 className="h-6 w-6 animate-spin text-slate-400" />
+          <div className="absolute inset-0 z-40 flex items-start justify-center bg-card/60 pt-10">
+            <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
           </div>
         )}
         <table className="w-full caption-bottom text-sm border-separate border-spacing-0 min-w-max">
-          <thead className="sticky top-0 z-30 bg-slate-900 shadow-xs border-none text-center">
+          <thead className="sticky top-0 z-30 bg-accent shadow-xs border-none text-center">
             {renderHeader()}
           </thead>
           <tbody>
@@ -95,13 +95,13 @@ export default function PaginatedTable<T>({
         </table>
       </div>
 
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-t bg-slate-50 text-sm text-slate-600">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-t border-border bg-muted/40 text-sm text-muted-foreground">
         <div className="flex items-center gap-2">
           <span>Rows per page:</span>
           <select
             value={pageSize}
             onChange={(e) => setPageSize(Number(e.target.value))}
-            className="h-8 rounded-md border border-slate-200 bg-white px-2 text-sm font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="h-8 rounded-md border border-input bg-card px-2 text-sm font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
           >
             {pageSizeOptions.map((size) => (
               <option key={size} value={size}>{size}</option>
@@ -118,17 +118,17 @@ export default function PaginatedTable<T>({
             type="button"
             onClick={() => setPage(Math.max(1, page - 1))}
             disabled={page <= 1}
-            className="h-8 w-8 flex items-center justify-center rounded-md border border-slate-200 bg-white disabled:opacity-40 disabled:cursor-not-allowed hover:bg-slate-100"
+            className="h-8 w-8 flex items-center justify-center rounded-md border border-input bg-card disabled:opacity-40 disabled:cursor-not-allowed hover:bg-accent"
             aria-label="Previous page"
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
-          <span className="font-medium text-slate-700">Page {page} of {totalPages}</span>
+          <span className="font-medium text-foreground">Page {page} of {totalPages}</span>
           <button
             type="button"
             onClick={() => setPage(Math.min(totalPages, page + 1))}
             disabled={page >= totalPages}
-            className="h-8 w-8 flex items-center justify-center rounded-md border border-slate-200 bg-white disabled:opacity-40 disabled:cursor-not-allowed hover:bg-slate-100"
+            className="h-8 w-8 flex items-center justify-center rounded-md border border-input bg-card disabled:opacity-40 disabled:cursor-not-allowed hover:bg-accent"
             aria-label="Next page"
           >
             <ChevronRight className="h-4 w-4" />

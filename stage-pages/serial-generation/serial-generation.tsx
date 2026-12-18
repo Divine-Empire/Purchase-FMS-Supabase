@@ -26,6 +26,8 @@ import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import { useDebounce } from "@/hooks/use-debounce";
+import { useColumnVisibility } from "@/hooks/use-column-visibility";
+import { ColumnSelector } from "@/components/column-selector";
 import { Label } from "@/components/ui/label";
 import {
     Command,
@@ -441,8 +443,9 @@ export default function SerialGeneration() {
     // always reflect the active search/location filter without needing the rows themselves.
     const [pendingCount, setPendingCount] = useState(0);
     const [historyCount, setHistoryCount] = useState(0);
-    const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
-    const [tabLoading, setTabLoading] = useState(false);
+    // Starts true so the very first render already shows the table's loading overlay instead of
+    // a flash of "No records" before the initial fetch's effect has had a chance to run.
+    const [tabLoading, setTabLoading] = useState(true);
     // Bumped after a mutation (serial generation submit) to force a refetch of the active tab
     // even when none of the other fetch dependencies (page/filters) changed.
     const [refreshNonce, setRefreshNonce] = useState(0);
@@ -456,10 +459,26 @@ export default function SerialGeneration() {
     const [filterDialogOpen, setFilterDialogOpen] = useState(false);
     const activeFilterCount = (indentFilter !== "no_filter" ? 1 : 0) + (locationFilter !== "All" ? 1 : 0);
 
+    // Column show/hide, persisted per tab so a reload keeps the user's choice (see OTP_Supabase's
+    // use-stage-list.ts / column-selector.tsx, which this mirrors).
+    const pendingColumnPanel = useColumnVisibility("pfms_serial_generation_cols_pending", PENDING_COLUMNS);
+    const historyColumnPanel = useColumnVisibility("pfms_serial_generation_cols_history", HISTORY_COLUMNS);
+    const columnPanel = activeTab === "pending" ? pendingColumnPanel : historyColumnPanel;
+    // History's "actions" column is the only way to open a row's details — Hide All keeps it, like
+    // Pending's "Actions" column (which isn't part of PENDING_COLUMNS at all; see serial-generation-pending.tsx).
+    const HISTORY_ACTIONS_KEY = useMemo(() => new Set(["actions"]), []);
+    const visiblePendingColumnsList = useMemo(
+        () => PENDING_COLUMNS.filter((c) => pendingColumnPanel.visible[c.key] !== false),
+        [pendingColumnPanel.visible]
+    );
+    const visibleHistoryColumnsList = useMemo(
+        () => HISTORY_COLUMNS.filter((c) => historyColumnPanel.visible[c.key] !== false),
+        [historyColumnPanel.visible]
+    );
+
     const [open, setOpen] = useState(false);
     const [selectedRecords, setSelectedRecords] = useState<any[]>([]);
     const [entriesMap, setEntriesMap] = useState<Record<string, WarrantyEntry[]>>({});
-    const [isSerialEnabled, setIsSerialEnabled] = useState(true);
     const [selectedPendingIds, setSelectedPendingIds] = useState<Set<string>>(new Set());
     // Keeps the actual selected record objects (not just ids) because pendingRows only ever
     // holds the current page — a record selected on an earlier page would otherwise be lost
@@ -470,6 +489,8 @@ export default function SerialGeneration() {
     const [isAutoMode, setIsAutoMode] = useState(false);
     const [vendorCodes, setVendorCodes] = useState<Record<string, string>>({});
     const [itemCodeMap, setItemCodeMap] = useState<Record<string, string>>({});
+    // item name -> lto_item_commons.srn_required. Missing entry = not required (unmatched/unknown item).
+    const [srnRequiredMap, setSrnRequiredMap] = useState<Record<string, boolean>>({});
     const [previewContent, setPreviewContent] = useState<Record<string, string>>({});
     const [startingSequence, setStartingSequence] = useState(1);
     const [isCheckingSequence, setIsCheckingSequence] = useState(false);
@@ -549,6 +570,7 @@ export default function SerialGeneration() {
                     }
                     if (json.itemCodeMap) setItemCodeMap((prev) => ({ ...prev, ...json.itemCodeMap }));
                     if (json.vendorCodeMap) setVendorCodes((prev) => ({ ...prev, ...json.vendorCodeMap }));
+                    if (json.srnRequiredMap) setSrnRequiredMap((prev) => ({ ...prev, ...json.srnRequiredMap }));
                 } else {
                     toast.error(json.error || "Failed to load data");
                 }
@@ -560,7 +582,6 @@ export default function SerialGeneration() {
             }
             if (!cancelled) {
                 setTabLoading(false);
-                setHasLoadedOnce(true);
             }
         }
         run();
@@ -950,10 +971,16 @@ export default function SerialGeneration() {
         }
     };
 
+    // Per-unit serials are only mandatory for items flagged srn_required=true on their
+    // lto_item_commons (name-matched); everything else just gets one auto-sequenced
+    // reference number for the whole lift, same as the old manual "No" toggle did.
+    const isRecSerialRequired = useCallback((rec: any) => srnRequiredMap[rec.data.itemName] === true, [srnRequiredMap]);
+    // Gates the Auto/Manual mode button — pointless once nothing in the batch needs per-unit serials.
+    const anySelectedRequireSerial = useMemo(() => selectedRecords.some(isRecSerialRequired), [selectedRecords, isRecSerialRequired]);
+
     const openForm = useCallback((records: any[]) => {
         setSelectedRecords(records);
         setIsAutoMode(false);
-        setIsSerialEnabled(true);
         setStartingSequence(1);
 
         const newEntriesMap: Record<string, WarrantyEntry[]> = {};
@@ -999,11 +1026,12 @@ export default function SerialGeneration() {
             // Serial Generation no longer waits on QC/Repair, so receivedQty (not readyQty) is
             // the count to generate serials for. See the openForm note above for the tradeoff.
             const qty = Math.max(1, parseInt(rec.data.receivedQty) || 1);
+            const required = isRecSerialRequired(rec);
 
-            const length = !isSerialEnabled ? 1 : qty;
+            const length = !required ? 1 : qty;
 
             newEntriesMap[rec.id] = Array.from({ length }, (_, idx) => {
-                if (!isSerialEnabled) {
+                if (!required) {
                     if (isCheckingSequence) {
                         return { serialNo: `${prefix}Loading...` };
                     } else {
@@ -1022,13 +1050,13 @@ export default function SerialGeneration() {
                 }
             });
 
-            if (!isCheckingSequence && (!isSerialEnabled || isAutoMode)) {
+            if (!isCheckingSequence && (!required || isAutoMode)) {
                 currentSeq += length;
             }
         });
 
         setEntriesMap(newEntriesMap);
-    }, [isAutoMode, isSerialEnabled, selectedRecords, vendorCodes, startingSequence, isCheckingSequence]);
+    }, [isAutoMode, isRecSerialRequired, selectedRecords, vendorCodes, startingSequence, isCheckingSequence]);
 
     const updateEntry = useCallback((recordId: string, idx: number, value: string) => {
         setEntriesMap((prev) => {
@@ -1099,7 +1127,7 @@ export default function SerialGeneration() {
 
                 let serialsForRecord = [];
 
-                if (!isSerialEnabled) {
+                if (!isRecSerialRequired(rec)) {
                     const entry = recEntries[0];
                     const serialNo = entry?.serialNo?.trim() || "";
 
@@ -1178,7 +1206,7 @@ export default function SerialGeneration() {
         } finally {
             setIsSubmitting(false);
         }
-    }, [selectedRecords, entriesMap, isSerialEnabled, refetchActiveTab, itemCodeMap, vendorCodes]);
+    }, [selectedRecords, entriesMap, isRecSerialRequired, refetchActiveTab, itemCodeMap, vendorCodes]);
 
     const updateDirectEntry = useCallback((idx: number, value: string) => {
         setDirectEntries((prev) => {
@@ -1354,14 +1382,14 @@ export default function SerialGeneration() {
     }, []);
 
     return (
-        <div className="h-full flex flex-col p-2 sm:p-4 gap-2 bg-[#f8fafc] overflow-hidden">
+        <div className="h-full flex flex-col p-2 sm:p-4 gap-2 bg-background overflow-hidden">
             <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as any)} className="w-full flex-1 flex flex-col min-h-0 gap-2">
                 <div className="shrink-0">
                     <div className="flex flex-wrap items-center gap-2">
-                        <TabsList className="bg-indigo-50/50 p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-indigo-100/50 w-full sm:w-auto shadow-2xs">
+                        <TabsList className="bg-muted p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-border w-full sm:w-auto shadow-2xs">
                             <TabsTrigger
                                 value="pending"
-                                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
+                                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
                             >
                                 <ClipboardList className="w-5 h-5 opacity-80 shrink-0" />
                                 <div className="flex flex-col items-start leading-none gap-1 text-left">
@@ -1378,7 +1406,7 @@ export default function SerialGeneration() {
                             </TabsTrigger>
                             <TabsTrigger
                                 value="history"
-                                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
+                                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
                             >
                                 <History className="w-5 h-5 opacity-80 shrink-0" />
                                 <div className="flex flex-col items-start leading-none gap-1 text-left">
@@ -1417,6 +1445,14 @@ export default function SerialGeneration() {
                             )}
                         </button>
 
+                        <ColumnSelector
+                            options={activeTab === "pending" ? PENDING_COLUMNS : HISTORY_COLUMNS}
+                            visible={columnPanel.visible}
+                            onToggle={columnPanel.toggle}
+                            onSelectAll={columnPanel.showAll}
+                            onHideAll={() => columnPanel.hideAll(activeTab === "history" ? HISTORY_ACTIONS_KEY : undefined)}
+                        />
+
                         <div className="flex items-center flex-wrap gap-2 w-full sm:w-auto sm:ml-auto">
                             {selectedPendingIds.size > 0 && (
                                 <Button
@@ -1431,8 +1467,7 @@ export default function SerialGeneration() {
                             )}
                             <Button
                                 onClick={() => setDirectFormOpen(true)}
-                                variant="outline"
-                                className="h-9 px-3 gap-1.5 border-input bg-card hover:bg-accent font-medium transition-colors"
+                                className="h-9 px-3 gap-1.5 bg-sidebar-primary hover:bg-sidebar-primary/90 text-sidebar-primary-foreground font-medium transition-colors"
                             >
                                 <PlusCircle className="w-4 h-4" />
                                 Form
@@ -1469,13 +1504,13 @@ export default function SerialGeneration() {
                                 <div className="space-y-1.5">
                                     <label className="text-sm font-semibold text-slate-700">Indent Wise Filter</label>
                                     <Select value={indentFilter} onValueChange={(val) => setIndentFilter(val as any)}>
-                                        <SelectTrigger className="w-full bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                                        <SelectTrigger className="w-full border-input bg-card">
                                             <SelectValue placeholder="No Filter" />
                                         </SelectTrigger>
-                                        <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
-                                            <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
-                                            <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
-                                            <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
+                                        <SelectContent>
+                                            <SelectItem value="no_filter">No Filter</SelectItem>
+                                            <SelectItem value="increasing">Increasing</SelectItem>
+                                            <SelectItem value="decreasing">Decreasing</SelectItem>
                                         </SelectContent>
                                     </Select>
                                 </div>
@@ -1483,13 +1518,13 @@ export default function SerialGeneration() {
                                 <div className="space-y-1.5">
                                     <label className="text-sm font-semibold text-slate-700">Location</label>
                                     <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
-                                        <SelectTrigger className="w-full bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
+                                        <SelectTrigger className="w-full border-input bg-card">
                                             <SelectValue placeholder="All Locations" />
                                         </SelectTrigger>
-                                        <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
-                                            <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
+                                        <SelectContent>
+                                            <SelectItem value="All">All Locations</SelectItem>
                                             {warehouseOptions.map((loc) => (
-                                                <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
+                                                <SelectItem key={loc} value={loc}>{loc}</SelectItem>
                                             ))}
                                         </SelectContent>
                                     </Select>
@@ -1520,18 +1555,11 @@ export default function SerialGeneration() {
                 )}
 
                 <div className="flex-1 min-h-0">
-                    {!hasLoadedOnce && tabLoading ? (
-                        <div className="flex flex-col items-center justify-center py-24 text-gray-500">
-                            <Loader2 className="w-8 h-8 animate-spin mb-4 text-black" />
-                            <p className="text-lg animate-pulse text-black font-medium">Loading records...</p>
-                        </div>
-                    ) : (
-                        <>
                             <TabsContent value="pending" className="mt-0 outline-none h-full">
                                 {pendingTotal === 0 && !tabLoading ? (
-                                    <div className="text-center py-12 text-gray-500">
-                                        <ShieldAlert className="w-10 h-10 mx-auto mb-3 text-gray-300" />
-                                        <p className="text-lg text-black">No pending Serial Generation entries</p>
+                                    <div className="text-center py-12 text-muted-foreground">
+                                        <ShieldAlert className="w-10 h-10 mx-auto mb-3 text-muted-foreground/40" />
+                                        <p className="text-lg text-foreground">No pending Serial Generation entries</p>
                                     </div>
                                 ) : (
                                     <SerialGenerationPending
@@ -1541,7 +1569,7 @@ export default function SerialGeneration() {
                                         toggleInvoiceExpanded={toggleInvoiceExpanded}
                                         handleCheckboxChange={handleCheckboxChange}
                                         openForm={openForm}
-                                        PENDING_COLUMNS={PENDING_COLUMNS}
+                                        PENDING_COLUMNS={visiblePendingColumnsList}
                                         renderCell={renderCell}
                                         formatDateDash={formatDateDash}
                                         fillHeight
@@ -1559,14 +1587,14 @@ export default function SerialGeneration() {
 
                             <TabsContent value="history" className="mt-0 outline-none h-full">
                                 {historyTotal === 0 && !tabLoading ? (
-                                    <div className="text-center py-12 text-gray-500">
-                                        <ShieldAlert className="w-10 h-10 mx-auto mb-3 text-gray-300" />
-                                        <p className="text-lg text-black">No completed Serial Generation entries</p>
+                                    <div className="text-center py-12 text-muted-foreground">
+                                        <ShieldAlert className="w-10 h-10 mx-auto mb-3 text-muted-foreground/40" />
+                                        <p className="text-lg text-foreground">No completed Serial Generation entries</p>
                                     </div>
                                 ) : (
                                     <SerialGenerationHistory
                                         history={historyRows}
-                                        HISTORY_COLUMNS={HISTORY_COLUMNS}
+                                        HISTORY_COLUMNS={visibleHistoryColumnsList}
                                         openHistoryDetails={openHistoryDetails}
                                         handleDownloadAllPDF={handleDownloadAllPDF}
                                         pdfGeneratingId={pdfGeneratingId}
@@ -1583,8 +1611,6 @@ export default function SerialGeneration() {
                                     />
                                 )}
                             </TabsContent>
-                        </>
-                    )}
                 </div>
             </Tabs>
 
@@ -1599,19 +1625,7 @@ export default function SerialGeneration() {
                                     <span>Vendor: <span className="font-medium text-gray-700">{selectedRecords[0].data.vendorName}</span></span>
                                     <span>Total Lifts: <span className="font-medium text-gray-700">{selectedRecords.length}</span></span>
                                 </div>
-                                <div className="flex items-center justify-between mt-2 flex-wrap gap-4">
-                                    <div className="flex items-center gap-2">
-                                        <span className="text-sm font-medium text-gray-700">Yes / No Toggle:</span>
-                                        <select
-                                            value={isSerialEnabled ? "Yes" : "No"}
-                                            onChange={(e) => setIsSerialEnabled(e.target.value === "Yes")}
-                                            className="h-8 rounded-md border border-slate-200 bg-white px-2 py-1 text-sm font-semibold text-slate-700 shadow-sm focus:border-amber-500 focus:outline-none"
-                                        >
-                                            <option value="Yes">Yes</option>
-                                            <option value="No">No</option>
-                                        </select>
-                                    </div>
-
+                                <div className="flex items-center justify-end mt-2 flex-wrap gap-4">
                                     <div className="flex items-center gap-2">
                                         <span className="text-sm font-medium text-gray-700">Serial Mode:</span>
                                         <Button
@@ -1619,16 +1633,16 @@ export default function SerialGeneration() {
                                             size="sm"
                                             variant={isAutoMode ? "default" : "outline"}
                                             className={
-                                                !isSerialEnabled
+                                                !anySelectedRequireSerial
                                                     ? "bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed min-w-[80px]"
                                                     : isAutoMode ? "bg-blue-600 hover:bg-blue-700 text-white min-w-[80px]" : "border-amber-500 text-amber-600 hover:bg-amber-50 min-w-[80px]"
                                             }
                                             onClick={() => {
-                                                if (isSerialEnabled) {
+                                                if (anySelectedRequireSerial) {
                                                     setIsAutoMode(!isAutoMode);
                                                 }
                                             }}
-                                            disabled={!isSerialEnabled || (isAutoMode && isCheckingSequence)}
+                                            disabled={!anySelectedRequireSerial || (isAutoMode && isCheckingSequence)}
                                         >
                                             {isAutoMode && isCheckingSequence ? (
                                                 <><Loader2 className="w-3 h-3 animate-spin mr-1.5" />Auto</>
@@ -1646,12 +1660,16 @@ export default function SerialGeneration() {
                         <div className="flex-1 overflow-y-auto space-y-6 py-4 pr-1">
                             {selectedRecords.map((rec) => {
                                 const recEntries = entriesMap[rec.id] || [];
+                                const required = isRecSerialRequired(rec);
                                 return (
                                     <div key={rec.id} className="border rounded-lg p-3 space-y-3 bg-white shadow-sm">
                                         <div className="bg-slate-50 px-3 py-2 -mx-3 -mt-3 rounded-t-lg border-b flex flex-wrap justify-between items-center text-xs font-semibold text-slate-700">
-                                            <div className="flex gap-3">
+                                            <div className="flex gap-3 items-center">
                                                 <span>Indent: <span className="font-bold text-slate-900">{rec.data.indentNo}</span></span>
                                                 <span>Lift: <span className="font-bold text-slate-900">{rec.data.liftNo || "-"}</span></span>
+                                                <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide ${required ? "bg-amber-100 text-amber-700" : "bg-slate-200 text-slate-500"}`}>
+                                                    {required ? "Serial required" : "Auto reference"}
+                                                </span>
                                             </div>
                                             <div className="flex gap-3">
                                                 <span>Item: <span className="font-bold text-slate-900">{rec.data.itemName}</span></span>
@@ -1676,9 +1694,9 @@ export default function SerialGeneration() {
                                                             value={entry.serialNo}
                                                             onChange={(e) => updateEntry(rec.id, idx, e.target.value)}
                                                             placeholder={isAutoMode ? "Auto-generated" : "Enter Serial Number"}
-                                                            className={`h-8 text-sm ${isAutoMode || !isSerialEnabled ? "bg-slate-50 font-mono" : ""}`}
+                                                            className={`h-8 text-sm ${isAutoMode || !required ? "bg-slate-50 font-mono" : ""}`}
                                                             required
-                                                            readOnly={isAutoMode || !isSerialEnabled}
+                                                            readOnly={isAutoMode || !required}
                                                         />
                                                     </div>
                                                     <div className="col-span-1 flex justify-center">
@@ -1690,7 +1708,7 @@ export default function SerialGeneration() {
                                                                     size="sm"
                                                                     className="h-8 w-8 p-0"
                                                                     onClick={() => handlePreview(rec.id, idx)}
-                                                                    disabled={!entry.serialNo.trim() || !isSerialEnabled}
+                                                                    disabled={!entry.serialNo.trim() || !required}
                                                                 >
                                                                     <Eye className="h-4 w-4" />
                                                                 </Button>

@@ -684,14 +684,6 @@ function computeDashboardData(
 
 export async function GET(request: NextRequest) {
   try {
-    let raw: RawDashboardData;
-    if (dashboardRawCache && dashboardRawCache.expiresAt > Date.now()) {
-      raw = dashboardRawCache.data;
-    } else {
-      raw = await fetchRawDashboardData();
-      dashboardRawCache = { data: raw, expiresAt: Date.now() + DASHBOARD_CACHE_TTL_MS };
-    }
-
     // ?role=&records= mirror the logged-in user's purchaser-based visibility
     // (lib/auth-context.tsx / lib/utils.ts#canViewPurchaserRecord), same
     // client-side-enforced trust model already used elsewhere in this app.
@@ -700,13 +692,38 @@ export async function GET(request: NextRequest) {
     const role = request.nextUrl.searchParams.get("role");
     const records = request.nextUrl.searchParams.get("records");
 
-    // `?fields=counts` is the Sidebar's badge-only poll — same cached raw data and
-    // the same stage-count logic, just skips building/returning the display arrays
-    // (overviewItems, purchaseItems, inTransitItems, receivedItems, warrantyItems,
-    // topReceivedOrders) that only the main Dashboard page reads.
+    // `?fields=counts` is the Sidebar's badge-only poll. It used to run the full heavy
+    // indent join (fetchRawDashboardData, 1000-row-paginated, deeply nested across every
+    // stage table) just to throw away everything but the stage counts. That same
+    // pending/count logic now lives as a SQL RPC (pfms_sidebar_stage_counts, verified to
+    // return identical numbers to the old in-memory computation for both admin and
+    // purchaser-scoped access) — so this path skips fetchRawDashboardData entirely.
     const countsOnly = request.nextUrl.searchParams.get("fields") === "counts";
+    if (countsOnly) {
+      const { data, error } = await supabase.rpc("pfms_sidebar_stage_counts", {
+        p_role: role,
+        p_access: records,
+      });
+      if (error) throw error;
+      const stageCounts: Record<string, number> = {};
+      for (const row of data || []) stageCounts[row.stage_name] = Number(row.pending_count) || 0;
+      return NextResponse.json({ success: true, data: { stageCounts } });
+    }
 
-    const responseBody = computeDashboardData(raw, { role, records }, countsOnly);
+    // Full Dashboard page load still needs the raw join (overview/purchase/in-transit/
+    // received/warranty item lists, top vendors) that the RPC doesn't cover, so it keeps
+    // the existing heavy-fetch + in-memory path (stageCounts here comes along for free as
+    // a byproduct of that same fetch — calling the RPC here too would just be a wasted
+    // extra round trip, not a speedup).
+    let raw: RawDashboardData;
+    if (dashboardRawCache && dashboardRawCache.expiresAt > Date.now()) {
+      raw = dashboardRawCache.data;
+    } else {
+      raw = await fetchRawDashboardData();
+      dashboardRawCache = { data: raw, expiresAt: Date.now() + DASHBOARD_CACHE_TTL_MS };
+    }
+
+    const responseBody = computeDashboardData(raw, { role, records }, false);
     return NextResponse.json(responseBody);
   } catch (error: any) {
     console.error("Dashboard API Error:", error);

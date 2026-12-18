@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/utils/supabase/server";
 import { ltoSupabase } from "@/utils/supabase/lto-server";
+import { COMMON_FIELDS_EMBED } from "@/utils/supabase/lto-item-common";
 import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
 import { pushToIms } from "@/lib/ims-sync";
@@ -311,7 +312,7 @@ async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
 
   const [{ data: itemsMaster }, { data: vendorsMaster }] = await Promise.all([
     itemNames.length
-      ? ltoSupabase.from("lto_items").select("item_code, item_name").in("item_name", itemNames)
+      ? ltoSupabase.from("lto_items").select(`item_code, item_name, ${COMMON_FIELDS_EMBED}`).in("item_name", itemNames)
       : Promise.resolve({ data: [] as any[] }),
     vendorNames.length
       ? supabase.from("pfms_vendor-master").select('"Vendor Code", "Vendor List"')
@@ -319,10 +320,13 @@ async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
   ]);
 
   const itemCodeMap: Record<string, string> = {};
+  // Unknown/unmatched items are simply absent here — frontend treats a missing entry as "not required".
+  const srnRequiredMap: Record<string, boolean> = {};
   (itemsMaster || []).forEach((row: any) => {
     const name = row.item_name?.trim();
     const code = row.item_code?.trim();
     if (name && code) itemCodeMap[name] = code;
+    if (name && row.lto_item_commons?.srn_required === true) srnRequiredMap[name] = true;
   });
 
   const vendorCodeMap: Record<string, string> = {};
@@ -347,6 +351,7 @@ async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
     totalCount,
     itemCodeMap,
     vendorCodeMap,
+    srnRequiredMap,
   });
 }
 

@@ -11,9 +11,10 @@ Reference files (read these before porting anything):
 - `components/column-selector.tsx` + `hooks/use-column-visibility.ts` — column show/hide
 - `hooks/use-debounce.ts` — generic debounce
 - `app/api/serial-generation/route.ts` — server-paginated API
-- `sql-queries/` (the `pfms_serial_generation_feed` view was created directly on the live DB via
-  `psql`, not committed as a migration file in this repo — see "Performance pattern" below for how
-  to recreate it for another stage)
+- `sql-queries/2026-12-19_serial-generation-view-to-rpc.sql` — the two parameterized RPC functions
+  (`pfms_serial_generation_page`, `pfms_serial_generation_counts`) created directly on the live DB
+  via `psql`, not applied through a migration tool — see "Performance pattern" below. These replace
+  an earlier `pfms_serial_generation_feed` VIEW (now dropped) with the same query, parameterized.
 
 ---
 
@@ -186,53 +187,69 @@ which PostgREST/`supabase-js` cannot paginate directly without a SQL-side helper
    for its `liftNo`). If the stage's pending/history split does *not* depend on a child table at
    all (e.g. a plain status column already on the parent row), you can likely skip straight to
    step 3 — no view is needed, see the "Options" note below.
-2. **Create a SQL VIEW** that pre-joins everything the table needs to display, and pre-computes the
-   pending/history `status` as a plain column PostgREST can `.eq()` filter on. Pattern (adapt table/
-   column names):
+2. **Write two parameterized SQL functions** (not a view — see the "VIEW vs RPC" note below for why
+   this is now the recommended default) that do the same join/anti-join/sort/filter logic as a view
+   would, but take the filters as arguments instead of baking them into a fixed query: one that
+   returns a page of rows, one that returns both tab counts in a single round trip. Pattern (adapt
+   table/column names — see `sql-queries/2026-12-19_serial-generation-view-to-rpc.sql` for a full
+   worked example):
    ```sql
-   CREATE OR REPLACE VIEW pfms_<stage>_feed AS
-   SELECT
-     parent.*,
-     child_agg.child_count,
-     CASE WHEN COALESCE(child_agg.child_count, 0) = 0 THEN 'pending' ELSE 'history' END AS status,
-     -- a natural-sort helper if the stage has an "IN-1851A" style indent number:
-     NULLIF(regexp_replace(parent."indentNo", '\D', '', 'g'), '')::bigint AS indent_num_sort
-   FROM pfms_<parent_table> parent
-   LEFT JOIN (
-     SELECT "liftNo", COUNT(*) AS child_count
-     FROM pfms_<child_table>
-     GROUP BY "liftNo"
-   ) child_agg ON child_agg."liftNo" = parent."liftNo"
-   -- any other joins (vendor/indent/PO) go here, same as the existing feed view
-   ;
-   GRANT SELECT ON pfms_<stage>_feed TO anon, authenticated;
+   CREATE OR REPLACE FUNCTION pfms_<stage>_page(
+     p_tab text, p_role text DEFAULT NULL, p_access text DEFAULT 'ALL',
+     p_location text DEFAULT 'All', p_search text DEFAULT NULL,
+     p_sort_desc boolean DEFAULT false, p_limit int DEFAULT 25, p_offset int DEFAULT 0
+   )
+   RETURNS TABLE (/* every column the page needs, with exact live column types — check via
+                    psql `\d "<table>"`, a mismatch fails at call time, not at CREATE FUNCTION time */)
+   LANGUAGE sql STABLE AS $$
+     WITH base AS (
+       SELECT parent.*, COALESCE(child_agg.child_count, 0) AS child_count,
+         CASE WHEN COALESCE(child_agg.child_count, 0) = 0 THEN 'pending' ELSE 'history' END AS status,
+         NULLIF(regexp_replace(parent."indentNo", '\D', '', 'g'), '')::bigint AS indent_num_sort
+       FROM pfms_<parent_table> parent
+       LEFT JOIN (SELECT "liftNo", COUNT(*) AS child_count FROM pfms_<child_table> GROUP BY "liftNo")
+         child_agg ON child_agg."liftNo" = parent."liftNo"
+       -- any other joins (vendor/indent/PO) go here
+     )
+     SELECT * FROM base b
+     WHERE b.status = p_tab
+       AND (UPPER(COALESCE(p_role,'')) = 'ADMIN' OR UPPER(COALESCE(p_access,'ALL')) = 'ALL' OR b.purchaser ILIKE p_access)
+       AND (p_location IS NULL OR p_location = 'All' OR b."warehouseLocation" = p_location)
+       AND (p_search IS NULL OR p_search = '' OR b."indentNo" ILIKE '%'||p_search||'%' /* OR other columns */)
+     ORDER BY
+       CASE WHEN p_sort_desc THEN b.indent_num_sort END DESC NULLS LAST,
+       CASE WHEN NOT p_sort_desc THEN b.indent_num_sort END ASC NULLS LAST
+     LIMIT p_limit OFFSET p_offset;
+   $$;
+   -- plus a sibling pfms_<stage>_counts(p_role, p_access, p_location, p_search) returning
+   -- (pending_count bigint, history_count bigint) over the same `base`/filter logic, no LIMIT.
+   GRANT EXECUTE ON FUNCTION pfms_<stage>_page(text,text,text,text,text,boolean,int,int) TO anon, authenticated;
+   GRANT EXECUTE ON FUNCTION pfms_<stage>_counts(text,text,text,text) TO anon, authenticated;
    ```
    Run this directly against the live DB via `psql` (see "DB access" note below) or have the user
    run it in the Supabase SQL editor — **never** via the `claude.ai Supabase` MCP tools in this
    environment without first confirming `mcp__claude_ai_Supabase__get_project` resolves to the
    *same* project ref as the app's own `SUPABASE_URL` (it did not, for this project — it pointed at
    an unrelated `hos-orders` project).
-   - Postgres only lets you *append* columns to an existing view with `CREATE OR REPLACE VIEW` —
-     you cannot insert a new column in the middle of the `SELECT` list on a second pass. If you
-     need to add a column later, add it at the end.
-   - Sanity-check the view immediately with read-only `SELECT count(*) ... WHERE status = 'pending'`
-     and compare against whatever count the current (slow) UI already shows, before building any
-     app code on top of it.
+   - Sanity-check immediately with a read-only `SELECT * FROM pfms_<stage>_counts('ADMIN','ALL','All',NULL)`
+     and compare against whatever count the current (slow) UI already shows, before building any app
+     code on top of it.
 3. **Rewrite the GET route** for that stage to accept `tab`, `page`, `pageSize`, `search`,
-   `indentFilter`/sort, `location`, and (if applicable) `role`/`records` query params, and do all
-   filtering server-side against the view:
+   `indentFilter`/sort, `location`, and (if applicable) `role`/`records` query params, and call the
+   RPC functions instead of a view:
    ```ts
-   let query = supabase.from("pfms_<stage>_feed").select("*", { count: "exact" }).eq("status", tab);
-   if (role !== "ADMIN" && records !== "ALL") query = query.ilike("purchaser", access);
-   if (location !== "All") query = query.eq("warehouseLocation", location);
-   if (search) query = query.or(sanitizedIlikeOrClause); // strip ( ) , from user input first
-   query = query.order("indent_num_sort", { ascending: indentFilter !== "decreasing" });
-   query = query.range((page - 1) * pageSize, page * pageSize - 1);
+   const feedParams = { p_role: role, p_access: role === "ADMIN" ? "ALL" : access, p_location: location, p_search: search || null };
+   const { data: counts } = await supabase.rpc("pfms_<stage>_counts", feedParams).single();
+   const { data: rows } = await supabase.rpc("pfms_<stage>_page", {
+     ...feedParams, p_tab: tab, p_sort_desc: indentFilter === "decreasing",
+     p_limit: pageSize, p_offset: (page - 1) * pageSize,
+   });
    ```
-   - Build a shared `applyFeedFilters(query, params, tab)` helper used by both the page-fetch
-     endpoint and a separate lightweight `?counts=true` endpoint (two `head: true, count: "exact"`
-     queries, no row data) that only feeds the tab badge numbers — this guarantees the badges and
-     the actual paginated results can never disagree.
+   - One shared `feedFilterParams(params)` helper builds the params object for both the page-fetch
+     RPC call and the separate lightweight `?counts=true` endpoint's RPC call — this guarantees the
+     badges and the actual paginated results can never disagree.
+   - `.rpc(...).single()` isn't typed without generated Supabase types; cast the result (`as any`)
+     rather than fighting the generic — not worth generating types for one function.
    - Only look up denormalized display data (item codes, vendor codes, etc.) for the names
      *actually present on the current page* (`.in("item_name", pageItemNames)`), never the whole
      catalog.
@@ -271,11 +288,13 @@ itself* fast and paginate correctly — but a view is not special magic, it's ju
 to push the same computation into Postgres instead of Node. Here are the real options, cheapest to
 most involved:**
 
-1. **A plain `VIEW`** (what we did). Zero storage cost, always reflects live data, but every query
-   against it still does the full join + aggregation at query time — Postgres's planner is good at
-   this with the right indexes, but it's not pre-computed. This is the right choice when the
-   underlying tables are tens of thousands of rows (our case: ~2,000 total feed rows) — the join is
-   cheap enough that "computed on every request" is already sub-100ms.
+1. **A plain `VIEW`.** Zero storage cost, always reflects live data, but every query against it
+   still does the full join + aggregation at query time — Postgres's planner is good at this with
+   the right indexes, but it's not pre-computed, and it's a fixed query (no parameters: filters have
+   to be layered on afterward via `.eq()`/`.ilike()`/`.range()`). This is fine when the underlying
+   tables are tens of thousands of rows — the join is cheap enough that "computed on every request"
+   is already sub-100ms — but **option 4 (RPC) is now the recommended default** over this for new
+   stages, since it costs nothing extra and is strictly more flexible (see the "Update" note below).
 
 2. **A `MATERIALIZED VIEW`**, refreshed on a schedule or via a trigger/`pg_notify`, if the join
    itself becomes expensive (hundreds of thousands+ rows, multiple joins, slow aggregates). Reads
@@ -316,7 +335,25 @@ a materialized view, a denormalized column, or an RPC. Partial/lazy *loading* (p
 parent table and filter for "no children" row-by-row in JS per page) would silently return pages
 with fewer than `pageSize` rows, or empty pages before the real end of data, because you can't know
 how many parent rows will survive the filter until you've checked each one against the child table.
-That's the actual reason a view was necessary here, not just "for speed."
+That's the actual reason a view (or an equivalent) was necessary here, not just "for speed."
+
+**Update — Serial Generation now uses option 4 (RPC), not the view.** After comparing against
+OTP_Supabase's pagination (it turned out to independently use the identical VIEW + `NOT EXISTS`
+pattern for its own pending tabs — it doesn't avoid the anti-join either, it just skips true
+server-side pagination on small result sets and paginates client-side instead), we replaced
+`pfms_serial_generation_feed` with two `LANGUAGE sql STABLE` functions:
+`pfms_serial_generation_page(p_tab, p_role, p_access, p_location, p_search, p_sort_desc, p_limit,
+p_offset)` for rows and `pfms_serial_generation_counts(p_role, p_access, p_location, p_search)` for
+both tab badge counts in one round trip. Same join/anti-join logic as the view, just parameterized
+instead of baked in — no persistent view object, and filters/sort/pagination are passed as function
+arguments instead of being layered on with `.eq()`/`.ilike()`/`.range()` against a fixed view.
+Verified byte-for-byte identical row order, totals, and filtered counts against the old view before
+dropping it (`DROP VIEW pfms_serial_generation_feed`) — see
+`sql-queries/2026-12-19_serial-generation-view-to-rpc.sql`. This is the better default for any new
+stage with an anti-join "pending" condition: write the RPC functions directly, skip the
+VIEW-then-migrate-to-RPC detour, since a view is strictly less flexible (one fixed query, can't take
+parameters, columns can only be appended via `CREATE OR REPLACE VIEW`) with no corresponding benefit
+over a function at this data scale.
 
 ---
 

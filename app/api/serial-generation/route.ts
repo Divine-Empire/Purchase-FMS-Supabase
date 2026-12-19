@@ -112,47 +112,33 @@ function findBestVendorMatch(negName: string, validMasters: any[]) {
   return best || null;
 }
 
-// Shared filter set (purchaser visibility, location, search) applied to the feed view by both
-// fetchTabPage (actual rows) and fetchTabCounts (badge counts) — kept in one place so the two
-// can never drift out of sync with each other.
-function applyFeedFilters(query: any, params: URLSearchParams, tab: "pending" | "history") {
+// Shared RPC-param builder (purchaser visibility, location, search) for both fetchTabPage
+// (actual rows, via pfms_serial_generation_page) and fetchTabCounts (badge counts, via
+// pfms_serial_generation_counts) — kept in one place so the two can never drift out of sync.
+// These call parameterized SQL functions instead of a fixed view: same anti-join/join logic,
+// but filters are passed in rather than baked into a persistent view object.
+function feedFilterParams(params: URLSearchParams) {
   const search = (params.get("search") || "").trim();
   const location = params.get("location") || "All";
   const role = params.get("role") || "";
   const records = params.get("records") || "";
-
-  query = query.eq("status", tab);
-
-  // Purchaser-based visibility — mirrors lib/utils.ts#canViewPurchaserRecord, now enforced
+  // Purchaser-based visibility — mirrors lib/utils.ts#canViewPurchaserRecord, enforced
   // server-side instead of filtering an already-downloaded full list client-side.
   const access = (records || "ALL").trim().toUpperCase();
-  if (role.toUpperCase() !== "ADMIN" && access !== "ALL") {
-    query = query.ilike("purchaser", access);
-  }
-
-  if (location && location !== "All") {
-    query = query.eq("warehouseLocation", location);
-  }
-
-  // Strip characters that are structurally meaningful in PostgREST's `.or()` filter syntax
-  // (comma separates conditions, parens group them) so a search term can't break the filter.
-  const safeSearch = search.replace(/[(),]/g, "").trim();
-  if (safeSearch) {
-    const pattern = `%${safeSearch}%`;
-    query = query.or(
-      `indentNo.ilike.${pattern},itemName.ilike.${pattern},selectedVendorName.ilike.${pattern},poNumber.ilike.${pattern},invoiceNumber.ilike.${pattern}`
-    );
-  }
-
-  return query;
+  return {
+    p_role: role,
+    p_access: role.toUpperCase() === "ADMIN" ? "ALL" : access,
+    p_location: location,
+    p_search: search || null,
+  };
 }
 
-// Serial Generation's Pending/History tabs, server-paginated + server-searched against the
-// pfms_serial_generation_feed view (joins material-received/lift/indent/negotiation/po-entry,
-// classifies pending vs history by serial existence, and excludes cancelled indents — all in
-// SQL). Replaces the old "fetch every receipt + every serial + the full item/vendor catalogs,
-// then filter/paginate in memory" approach, which shipped the whole dataset (~4MB+) on every
-// load regardless of what the user actually needed to see.
+// Serial Generation's Pending/History tabs, server-paginated + server-searched via the
+// pfms_serial_generation_page/_counts RPC functions (joins material-received/lift/indent/
+// negotiation/po-entry, classify pending vs history by serial existence, and exclude
+// cancelled indents — all in SQL). Replaces the old "fetch every receipt + every serial +
+// the full item/vendor catalogs, then filter/paginate in memory" approach, which shipped the
+// whole dataset (~4MB+) on every load regardless of what the user actually needed to see.
 async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
   const params = request.nextUrl.searchParams;
   const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
@@ -199,34 +185,22 @@ async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
   const viewStart = Math.max(0, overallStart - directTotal);
   const viewEnd = Math.max(0, overallEnd - directTotal); // exclusive
 
+  const feedParams = feedFilterParams(params);
+  const { data: countsRow, error: countsError } = await supabase.rpc("pfms_serial_generation_counts", feedParams).single();
+  if (countsError) throw countsError;
+  const viewTotalCount = (tab === "pending" ? (countsRow as any)?.pending_count : (countsRow as any)?.history_count) || 0;
+
   let rows: any[] = [];
-  let viewTotalCount = 0;
   if (viewEnd > viewStart) {
-    let query = applyFeedFilters(
-      supabase.from("pfms_serial_generation_feed").select("*", { count: "exact" }),
-      params,
-      tab
-    );
-    if (indentFilter === "decreasing") {
-      query = query.order("indent_num_sort", { ascending: false, nullsFirst: false }).order("indentNo", { ascending: false });
-    } else {
-      query = query.order("indent_num_sort", { ascending: true, nullsFirst: false }).order("indentNo", { ascending: true });
-    }
-    query = query.range(viewStart, viewEnd - 1);
-    const { data, error, count } = await query;
+    const { data, error } = await supabase.rpc("pfms_serial_generation_page", {
+      ...feedParams,
+      p_tab: tab,
+      p_sort_desc: indentFilter === "decreasing",
+      p_limit: viewEnd - viewStart,
+      p_offset: viewStart,
+    });
     if (error) throw error;
     rows = data || [];
-    viewTotalCount = count || 0;
-  } else {
-    // This page is entirely within the direct-batches block — still need the view's total count.
-    const countQuery = applyFeedFilters(
-      supabase.from("pfms_serial_generation_feed").select("*", { count: "exact", head: true }),
-      params,
-      tab
-    );
-    const { count, error } = await countQuery;
-    if (error) throw error;
-    viewTotalCount = count || 0;
   }
 
   const totalCount = directTotal + viewTotalCount;
@@ -361,22 +335,10 @@ async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
 async function fetchTabCounts(request: NextRequest) {
   const params = request.nextUrl.searchParams;
 
-  const [pendingRes, historyRes] = await Promise.all([
-    applyFeedFilters(
-      supabase.from("pfms_serial_generation_feed").select("*", { count: "exact", head: true }),
-      params,
-      "pending"
-    ),
-    applyFeedFilters(
-      supabase.from("pfms_serial_generation_feed").select("*", { count: "exact", head: true }),
-      params,
-      "history"
-    ),
-  ]);
-  if (pendingRes.error) throw pendingRes.error;
-  if (historyRes.error) throw historyRes.error;
+  const { data: countsRow, error } = await supabase.rpc("pfms_serial_generation_counts", feedFilterParams(params)).single();
+  if (error) throw error;
 
-  let historyCount = historyRes.count || 0;
+  let historyCount = (countsRow as any)?.history_count || 0;
   const search = (params.get("search") || "").trim().toLowerCase();
   const { data: directSerials } = await supabase
     .from("pfms_direct_serial_numbers")
@@ -388,7 +350,7 @@ async function fetchTabCounts(request: NextRequest) {
   }
   historyCount += batchIds.size;
 
-  return NextResponse.json({ success: true, pendingCount: pendingRes.count || 0, historyCount });
+  return NextResponse.json({ success: true, pendingCount: (countsRow as any)?.pending_count || 0, historyCount });
 }
 
 export async function POST(request: NextRequest) {

@@ -61,9 +61,11 @@ po_entry AS (
     AND NOT EXISTS (SELECT 1 FROM "pfms_po-entry" p WHERE p."indentNo" = vi."indentNo")
 ),
 follow_up_vendor AS (
-  SELECT count(*) c FROM visible_indents vi
+  SELECT COUNT(DISTINCT COALESCE(NULLIF(TRIM(p."poNumber"), ''), '__NO_PO__')) AS c
+  FROM visible_indents vi
+  JOIN "pfms_po-entry" p ON p."indentNo" = vi."indentNo"
   WHERE vi."indentNo" NOT IN (SELECT "indentNo" FROM cancelled_indent_wide)
-    AND EXISTS (SELECT 1 FROM "pfms_po-entry" p WHERE p."indentNo" = vi."indentNo")
+    AND EXISTS (SELECT 1 FROM pfms_negotiation n WHERE n."indentNo" = vi."indentNo")
     AND COALESCE((SELECT a."approvedQty" FROM "pfms_indent-approval" a WHERE a."indentNo" = vi."indentNo"), vi.quantity, 0)
         > COALESCE((SELECT lt.total_lifted FROM lift_totals lt WHERE lt."indentNo" = vi."indentNo"), 0)
 ),

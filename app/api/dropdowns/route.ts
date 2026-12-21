@@ -264,6 +264,13 @@ export async function GET(request: Request) {
       });
     }
 
+    // Lean transporter option list for Follow-Up Vendor (~300 B) — replaces calling the
+    // full ~1.96 MB no-section GET just to populate TransporterCombobox.
+    if (section === "follow-up-options") {
+      const transporterOptions = await fetchDropdownCategoryOptions("Transporter");
+      return NextResponse.json({ success: true, data: { transporterOptions } });
+    }
+
     // Lean option lists for Create Indent / Indent Approval (~400 B, zero items) — replaces
     // loading the full ~5300-item catalog on mount now that pickers use section=item-search.
     if (section === "indent-options") {

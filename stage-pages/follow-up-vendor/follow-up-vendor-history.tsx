@@ -1,19 +1,19 @@
 "use client";
 
 import React from "react";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 import { FileText, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import PaginatedTable from "@/components/paginated-table";
 import { parseSheetDate, cn, formatDateTimeDash } from "@/lib/utils";
 
 const formatDateDash = (date: any) => formatDateTimeDash(date);
+
+const formatDisplayDate = (d: any) => {
+  if (!d || d === "" || d === "-") return "-";
+  const date = new Date(d);
+  if (isNaN(date.getTime())) return String(d);
+  return date.toLocaleDateString("en-IN");
+};
 
 const calculateDelay = (planned: any, actual: any) => {
   if (!planned || !actual) return "-";
@@ -39,122 +39,130 @@ const calculateDelay = (planned: any, actual: any) => {
 };
 
 interface FollowUpVendorHistoryProps {
-  filteredHistoryData: any[];
-  sheetRecords: any[];
+  history: any[];
+  columns: readonly { readonly key: string; readonly label: string }[];
   isAdmin?: boolean;
   onEdit?: (row: any) => void;
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (pageSize: number) => void;
+  loading?: boolean;
 }
 
 export default function FollowUpVendorHistory({
-  filteredHistoryData,
-  sheetRecords,
+  history,
+  columns: visibleColumns,
   isAdmin,
   onEdit,
+  page,
+  pageSize,
+  totalCount,
+  onPageChange,
+  onPageSizeChange,
+  loading,
 }: FollowUpVendorHistoryProps) {
   return (
-    <div className="border rounded-lg overflow-auto flex-1 flex flex-col min-h-[350px] md:min-h-0 bg-white">
-      <Table>
-        <TableHeader className="bg-slate-900 sticky top-0 z-10 shadow-sm [&_th]:text-white [&_th]:font-semibold [&_th]:h-12 border-b-0">
-          <TableRow className="border-b-0 hover:bg-slate-900">
-            {isAdmin && <TableHead>Edit</TableHead>}
-            <TableHead>Indent No.</TableHead>
-            <TableHead>Planned</TableHead>
-            <TableHead>Actual</TableHead>
-            <TableHead>Delay</TableHead>
-            <TableHead>Lift No.</TableHead>
-            <TableHead>Vendor</TableHead>
-            <TableHead>PO No.</TableHead>
-            <TableHead>Follow-Up Date</TableHead>
-            <TableHead>Remarks</TableHead>
-            <TableHead>Item</TableHead>
-            <TableHead>Qty Lifted</TableHead>
-            <TableHead>Transporter</TableHead>
-            <TableHead>Vehicle</TableHead>
-            <TableHead>Contact</TableHead>
-            <TableHead>LR No</TableHead>
-            <TableHead>Dispatch Date</TableHead>
-            <TableHead>Freight</TableHead>
-            <TableHead>Advance</TableHead>
-            <TableHead>Payment Date</TableHead>
-            <TableHead>Status</TableHead>
-            <TableHead>Bilty</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {filteredHistoryData.map((row) => {
-            const formatDisplayDate = (d: any) => {
-              if (!d || d === "" || d === "-") return "-";
-              const date = new Date(d);
-              if (isNaN(date.getTime())) return d;
-              return date.toLocaleDateString("en-IN");
-            };
+    <PaginatedTable
+      items={history}
+      getRowKey={(row: any) => row.id}
+      recordLabel="lifts"
+      pageSizeOptions={[25, 50, 100]}
+      fillHeight
+      server={{ page, pageSize, totalCount, onPageChange, onPageSizeChange, loading }}
+      renderHeader={() => (
+        <tr className="hover:bg-transparent border-none bg-accent text-accent-foreground">
+          {isAdmin && (
+            <th className="sticky left-0 z-40 bg-accent border-b border-border px-3 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider text-center">
+              Edit
+            </th>
+          )}
+          {visibleColumns.map((col) => (
+            <th
+              key={col.key}
+              className="bg-accent border-b border-border px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider text-left"
+            >
+              {col.label}
+            </th>
+          ))}
+        </tr>
+      )}
+      renderRow={(row: any) => {
+        const delayVal = calculateDelay(row.planned5, row.actual5);
 
-            const indentRecord = sheetRecords.find((r) =>
-              String(r.data.indentNumber).trim().toLowerCase() ===
-              String(row.indentNumber).trim().toLowerCase()
-            );
-
-            const delayVal = calculateDelay(indentRecord?.data?.planned5 || indentRecord?.data?.plannedDate, indentRecord?.data?.actual5 || indentRecord?.data?.actualDate);
-
-            return (
-              <TableRow key={row.id} className="even:bg-slate-50/30 hover:bg-indigo-50/15 transition-colors border-b border-slate-100">
-                {isAdmin && (
-                  <TableCell>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => onEdit?.(row)}
-                      className="h-7 px-2.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border-indigo-200 cursor-pointer"
-                    >
-                      <Pencil className="w-3 h-3 mr-1" /> Edit
-                    </Button>
-                  </TableCell>
-                )}
-                <TableCell className="font-medium">{row.indentNumber || "-"}</TableCell>
-                <TableCell>{indentRecord ? formatDateDash(indentRecord.data.planned5) : "-"}</TableCell>
-                <TableCell>{indentRecord ? formatDateDash(indentRecord.data.actual5) : "-"}</TableCell>
-                <TableCell className={cn(
-                  delayVal !== "0" && delayVal !== "-" && "text-amber-700 font-bold",
-                  delayVal === "0" && "text-emerald-700 font-semibold"
-                )}>
-                  {delayVal}
-                </TableCell>
-                <TableCell>{row.liftNo || "-"}</TableCell>
-                <TableCell>{row.vendorName || "-"}</TableCell>
-                <TableCell className="font-mono">{row.poNumber || "-"}</TableCell>
-                <TableCell>{formatDisplayDate(row.nextFollowUpDate)}</TableCell>
-                <TableCell>{row.remarks || "-"}</TableCell>
-                <TableCell>{row.itemName || "-"}</TableCell>
-                <TableCell>{row.liftingQty || "-"}</TableCell>
-                <TableCell>{row.transporterName || "-"}</TableCell>
-                <TableCell>{row.vehicleNo || "-"}</TableCell>
-                <TableCell>{row.contactNo || "-"}</TableCell>
-                <TableCell>{row.lrNo || "-"}</TableCell>
-                <TableCell>{formatDisplayDate(row.dispatchDate)}</TableCell>
-                <TableCell>{row.freightAmount ? `₹${row.freightAmount}` : "-"}</TableCell>
-                <TableCell>{row.advanceAmount ? `₹${row.advanceAmount}` : "-"}</TableCell>
-                <TableCell>{formatDisplayDate(row.paymentDate)}</TableCell>
-                <TableCell>{row.paymentStatus || "-"}</TableCell>
-                <TableCell>
-                  {row.biltyCopy ? (
-                    <a
-                      href={row.biltyCopy}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1 text-green-600 hover:underline text-xs"
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>View Bilty</span>
-                    </a>
-                  ) : (
-                    "-"
+        const renderCell = (key: string) => {
+          switch (key) {
+            case "planned5":
+            case "actual5":
+              return formatDateDash(row[key]);
+            case "delay":
+              return (
+                <span
+                  className={cn(
+                    delayVal !== "0" && delayVal !== "-" && "text-amber-700 font-bold",
+                    delayVal === "0" && "text-emerald-700 font-semibold"
                   )}
-                </TableCell>
-              </TableRow>
-            );
-          })}
-        </TableBody>
-      </Table>
-    </div>
+                >
+                  {delayVal}
+                </span>
+              );
+            case "nextFollowUpDate":
+            case "dispatchDate":
+            case "paymentDate":
+              return formatDisplayDate(row[key]);
+            case "freightAmount":
+            case "advanceAmount":
+              return row[key] !== null && row[key] !== "" && row[key] !== undefined
+                ? `₹${row[key]}`
+                : "-";
+            case "poNumber":
+              return <span className="font-mono">{row.poNumber || "-"}</span>;
+            case "indentNumber":
+              return <span className="font-medium font-mono">{row.indentNumber || "-"}</span>;
+            case "biltyCopy":
+              return row.biltyCopy ? (
+                <a
+                  href={row.biltyCopy}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-green-600 hover:underline text-xs"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>View Bilty</span>
+                </a>
+              ) : (
+                "-"
+              );
+            default: {
+              const val = row[key];
+              return val !== "" && val !== null && val !== undefined ? val : "-";
+            }
+          }
+        };
+
+        return (
+          <tr className="even:bg-muted/30 hover:bg-accent/30 transition-colors border-b border-border">
+            {isAdmin && (
+              <td className="sticky left-0 z-20 bg-card border-b border-border px-3 py-2 text-center">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onEdit?.(row)}
+                  className="h-7 px-2.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border-indigo-200 cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3 mr-1" /> Edit
+                </Button>
+              </td>
+            )}
+            {visibleColumns.map((col) => (
+              <td key={col.key} className="border-b border-border px-4 py-2 text-foreground whitespace-nowrap">
+                {renderCell(col.key)}
+              </td>
+            ))}
+          </tr>
+        );
+      }}
+    />
   );
 }

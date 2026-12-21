@@ -44,8 +44,8 @@ export default function LoginPage() {
                     <div className="mb-6 flex flex-col items-center gap-3 text-center">
                         <img src="/divine-logo.svg" alt="Divine" className="h-16 w-auto" />
                         <div>
-                            <h1 className="text-xl font-semibold tracking-tight text-foreground">Purchase Mgmt System</h1>
-                            <p className="text-sm text-muted-foreground">Sign in to access your dashboard</p>
+                            <h1 className="text-xl font-semibold tracking-tight text-foreground">Purchase Management System</h1>
+                            <p className="text-sm text-muted-foreground">Divine Empire Pvt. Ltd.</p>
                         </div>
                     </div>
 

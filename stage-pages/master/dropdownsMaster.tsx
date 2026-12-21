@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useAuth } from "@/lib/auth-context";
+import { invalidateIndentDropdowns } from "@/lib/indent-dropdowns";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -791,6 +792,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
         setManualCategory("");
         setAddItemError("");
         setOpenItemModal(false);
+        invalidateIndentDropdowns();
         refreshItemsList();
         if (!itemCategoryOptions.includes(finalCategory)) {
           setItemCategoryOptions((prev) => [...prev, finalCategory].sort());
@@ -882,6 +884,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
       if (json.success) {
         toast.success("Item updated successfully");
         setOpenEditItemModal(false);
+        invalidateIndentDropdowns();
         refreshItemsList();
         if (!itemCategoryOptions.includes(finalCategory)) {
           setItemCategoryOptions((prev) => [...prev, finalCategory].sort());

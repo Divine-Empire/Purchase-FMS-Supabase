@@ -26,6 +26,7 @@ import { toast } from "sonner";
 import { X, Loader2, FileText, Upload } from "lucide-react";
 import { cn, getFmsTimestamp } from "@/lib/utils";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
+import { getCachedIndentDropdowns, loadIndentDropdowns } from "@/lib/indent-dropdowns";
 import { Check, ChevronsUpDown } from "lucide-react";
 import {
   Command,
@@ -40,45 +41,6 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-
-// Module-scope cache + in-flight dedupe (same pattern as hooks/use-warehouse-options.ts):
-// this form data is identical for every user/session, so fetch it once per page load no
-// matter how many times the create/edit modal opens, and share one in-flight request across
-// concurrent openers instead of firing a duplicate network call each time.
-type CreateIndentDropdowns = {
-  createdByOptions: string[];
-  warehouseOptions: string[];
-  uomOptions: string[];
-  dropdownData: Array<{ itemCode: string; category: string; itemName: string }>;
-};
-let cachedDropdowns: CreateIndentDropdowns | null = null;
-let dropdownsInFlight: Promise<CreateIndentDropdowns> | null = null;
-
-async function loadCreateIndentDropdowns(): Promise<CreateIndentDropdowns> {
-  if (cachedDropdowns) return cachedDropdowns;
-  if (!dropdownsInFlight) {
-    dropdownsInFlight = fetch("/api/dropdowns?section=create-indent")
-      .then((res) => res.json())
-      .then((json) => {
-        const data: CreateIndentDropdowns = json?.success
-          ? {
-              createdByOptions: json.data.createdByOptions || [],
-              warehouseOptions: json.data.warehouseOptions || [],
-              uomOptions: json.data.uomOptions || [],
-              dropdownData: json.data.dropdownData || [],
-            }
-          : { createdByOptions: [], warehouseOptions: [], uomOptions: [], dropdownData: [] };
-        cachedDropdowns = data;
-        return data;
-      })
-      .catch((e) => {
-        console.error("Error fetching dropdown options:", e);
-        dropdownsInFlight = null;
-        return { createdByOptions: [], warehouseOptions: [], uomOptions: [], dropdownData: [] };
-      });
-  }
-  return dropdownsInFlight;
-}
 
 interface CreateIndentPendingProps {
   pending: any[];
@@ -252,18 +214,19 @@ export default function CreateIndentPending({
   const [dropdownData, setDropdownData] = useState<Array<{ itemCode: string; category: string; itemName: string }>>([]);
 
   // Lazy: only fetched the first time the Create or Edit modal is actually opened, not on
-  // every pending-list page view — most visits never open either modal.
+  // every pending-list page view — shares the cache with Indent Approval (lib/indent-dropdowns.ts).
   useEffect(() => {
     if (!openCreateModal && !editOpen) return;
-    if (cachedDropdowns) {
-      setCreatedByOptions(cachedDropdowns.createdByOptions);
-      setWarehouseOptions(cachedDropdowns.warehouseOptions);
-      setUomOptions(cachedDropdowns.uomOptions);
-      setDropdownData(cachedDropdowns.dropdownData);
+    const cached = getCachedIndentDropdowns();
+    if (cached) {
+      setCreatedByOptions(cached.createdByOptions);
+      setWarehouseOptions(cached.warehouseOptions);
+      setUomOptions(cached.uomOptions);
+      setDropdownData(cached.dropdownData);
       return;
     }
     let cancelled = false;
-    loadCreateIndentDropdowns().then((data) => {
+    loadIndentDropdowns().then((data) => {
       if (cancelled) return;
       setCreatedByOptions(data.createdByOptions);
       setWarehouseOptions(data.warehouseOptions);

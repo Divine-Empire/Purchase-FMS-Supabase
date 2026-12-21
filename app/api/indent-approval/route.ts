@@ -6,120 +6,96 @@ import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
 import { generateItemCode } from "@/app/api/helper/itemCodeGenerator";
 
-// Short-lived in-memory cache for this stage's raw fetch (indents + cancellations) —
-// same pattern as app/api/dashboard/route.ts. Every navigation back to this page, or
-// every poll, re-ran the full paginated indent+approval fetch; a 45s TTL means bursts
-// of GETs within that window (same warm instance) reuse the already-fetched data
-// instead of re-querying Supabase. Only the raw rows are cached, not a per-request
-// computed result — statusFilter is applied fresh each time against the cached rows.
-// Cleared on any successful write below so a user's own change is reflected
-// immediately on their next load, instead of waiting out the TTL.
-const INDENT_APPROVAL_CACHE_TTL_MS = 45_000;
-let indentApprovalRawCache: { indents: any[]; cancelledNos: Set<string>; expiresAt: number } | null = null;
+// Builds the shared filter params for both pfms_indent_approval_page and _counts — one place
+// so the tab badge counts and the actual paginated rows can never disagree. See
+// sql-queries/2026-12-21_indent-approval-rpc-pagination.sql for the function definitions and
+// sql-queries/STAGE_UI_PERFORMANCE_PATTERN.md for the pattern this follows (Create Indent).
+function feedFilterParams(params: URLSearchParams) {
+  const search = (params.get("search") || "").trim();
+  const location = params.get("location") || "All";
+  const status = (params.get("statusFilter") || "all").toLowerCase();
+  const role = params.get("role") || "";
+  const records = params.get("records") || "";
+  const access = (records || "ALL").trim().toUpperCase();
+  return {
+    p_role: role,
+    p_access: role.toUpperCase() === "ADMIN" ? "ALL" : access,
+    p_location: location,
+    p_status: status,
+    p_search: search || null,
+  };
+}
 
-async function fetchRawIndentApprovalData() {
-  // Fetch all indents and join with indent-approval. Paginated in 1000-row pages —
-  // pfms_indent_generation already exceeds PostgREST's default 1000-row cap, so an
-  // unpaginated select here was silently dropping the oldest indents (same bypass
-  // pattern as app/api/dashboard/route.ts).
-  const indents: any[] = [];
-  {
-    let page = 0;
-    const pageSize = 1000;
-    let hasMore = true;
-    while (hasMore) {
-      const { data: pageIndents, error } = await supabase
-        .from("pfms_indent_generation")
-        .select("*, approval:pfms_indent-approval(*)")
-        .order("timestamp", { ascending: false })
-        .range(page * pageSize, (page + 1) * pageSize - 1);
-
-      if (error) throw error;
-      if (!pageIndents || pageIndents.length === 0) {
-        hasMore = false;
-      } else {
-        indents.push(...pageIndents);
-        hasMore = pageIndents.length === pageSize;
-        page++;
-      }
-    }
-  }
-
-  // Fetch cancellations
-  const { data: cancelledList } = await supabase
-    .from("pfms_order-cancellation")
-    .select("indentNo");
-  const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-  return { indents, cancelledNos };
+function mapRpcRow(row: any) {
+  return {
+    id: `${row.indentNo}-${row.db_id}`,
+    dbId: row.db_id,
+    rowIndex: null,
+    stage: 2,
+    status: row.has_approval ? "completed" : "pending",
+    createdAt: row.plannedDate,
+    history: [],
+    data: {
+      indentNumber: row.indentNo,
+      createdBy: row.createdBy,
+      category: row.category,
+      itemName: row.itemName,
+      quantity: row.quantity,
+      warehouseLocation: row.warehouseLocation,
+      itemCode: row.itemCode,
+      leadTime: row.leadTime,
+      plannedDate: row.plannedDate,
+      actualDate: row.actualDate,
+      delay: null,
+      status: row.status,
+      approvedQty: row.approvedQty,
+      vendorType: row.vendorType,
+      remarks: row.remarks,
+      attachment: row.attachment,
+      purchaser: row.purchaser || null,
+    },
+  };
 }
 
 export async function GET(request: NextRequest) {
   try {
-    const { searchParams } = new URL(request.url);
-    const statusFilter = (searchParams.get("status") || searchParams.get("statusFilter") || "all").toLowerCase();
+    const { searchParams: params } = new URL(request.url);
+    const tab = (params.get("tab") === "history" ? "completed" : params.get("tab")) || "pending";
+    const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
+    const pageSize = Math.max(1, parseInt(params.get("pageSize") || "25", 10) || 25);
+    const indentFilter = params.get("indentFilter") || "no_filter";
+    const feedParams = feedFilterParams(params);
 
-    let raw: { indents: any[]; cancelledNos: Set<string> };
-    if (indentApprovalRawCache && indentApprovalRawCache.expiresAt > Date.now()) {
-      raw = indentApprovalRawCache;
-    } else {
-      raw = await fetchRawIndentApprovalData();
-      indentApprovalRawCache = { ...raw, expiresAt: Date.now() + INDENT_APPROVAL_CACHE_TTL_MS };
-    }
-    const { indents, cancelledNos } = raw;
-
-    const mappedData = indents
-      .map((row: any) => {
-        const approvalArray = row.approval;
-        const hasApproval = Array.isArray(approvalArray) ? approvalArray.length > 0 : !!approvalArray;
-        const approvalData = hasApproval ? (Array.isArray(approvalArray) ? approvalArray[0] : approvalArray) : {};
-
-        const status = hasApproval ? "completed" : "pending";
-
-        return {
-          id: `${row.indentNo}-${row.id}`,
-          dbId: row.id,
-          rowIndex: null, // Not needed for Supabase
-          stage: 2,
-          status: status,
-          createdAt: row.timestamp,
-          history: [],
-          data: {
-            indentNumber: row.indentNo,
-            timestamp: row.timestamp,
-            createdBy: row.createdBy,
-            category: row.category,
-            itemName: row.itemName,
-            quantity: row.quantity, // Original requested quantity
-            warehouseLocation: row.warehouseLocation,
-            itemCode: row.itemCode,
-            leadTime: row.leadTime,
-            plannedDate: row.plannedIndentApproval, // plannedIndentApproval from generation
-            actualDate: hasApproval ? approvalData.timestamp : null, // timestamp from approval
-            delay: null, // Delay can be calculated dynamically or left null
-            status: hasApproval ? (approvalData.status || "approved") : "pending",
-            approvedQty: hasApproval ? approvalData.approvedQty : null,
-            vendorType: hasApproval ? approvalData.vendorType : null,
-            remarks: hasApproval ? approvalData.remarks : null,
-            attachment: hasApproval ? approvalData.imgOptional : null,
-            purchaser: row.purchaser || null
-          }
-        };
-      })
-      .filter((row: any) => {
-        if (row.data.indentNumber?.startsWith("IN-DIR-") || row.data.category === "Direct") {
-          return false;
-        }
-        if (row.status === "pending" && cancelledNos.has(row.data.indentNumber)) {
-          return false;
-        }
-        if (row.status === "completed" && statusFilter !== "all") {
-          return row.data.status?.toLowerCase() === statusFilter;
-        }
-        return true;
+    if (params.get("counts") === "true") {
+      const { data: countsRow, error } = await supabase.rpc("pfms_indent_approval_counts", feedParams).single();
+      if (error) throw error;
+      return NextResponse.json({
+        success: true,
+        pendingCount: (countsRow as any)?.pending_count || 0,
+        historyCount: (countsRow as any)?.completed_count || 0,
       });
+    }
 
-    return NextResponse.json({ success: true, data: mappedData });
+    const { data: countsRow, error: countsError } = await supabase.rpc("pfms_indent_approval_counts", feedParams).single();
+    if (countsError) throw countsError;
+    const totalCount = (tab === "pending" ? (countsRow as any)?.pending_count : (countsRow as any)?.completed_count) || 0;
+
+    const { data: rows, error } = await supabase.rpc("pfms_indent_approval_page", {
+      ...feedParams,
+      p_tab: tab,
+      p_sort_desc: indentFilter === "decreasing",
+      p_limit: pageSize,
+      p_offset: (page - 1) * pageSize,
+    });
+    if (error) throw error;
+
+    return NextResponse.json({
+      success: true,
+      data: (rows || []).map(mapRpcRow),
+      totalCount,
+      pendingCount: (countsRow as any)?.pending_count || 0,
+      historyCount: (countsRow as any)?.completed_count || 0,
+    });
   } catch (error: any) {
     console.error("Error fetching approvals:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -172,7 +148,6 @@ export async function POST(request: NextRequest) {
         if (approvalUpdateError) throw approvalUpdateError;
       }
 
-      indentApprovalRawCache = null;
       return NextResponse.json({ success: true });
     }
 
@@ -238,7 +213,6 @@ export async function POST(request: NextRequest) {
         .select("indentNo");
       if (indentUpdateError) throw indentUpdateError;
 
-      indentApprovalRawCache = null;
       return NextResponse.json({ success: true, itemCode, updatedCount: (updatedIndents || []).length });
     }
 
@@ -301,7 +275,6 @@ export async function POST(request: NextRequest) {
           .eq("indentNo", record.data.indentNumber);
       }
 
-      indentApprovalRawCache = null;
       return NextResponse.json({ success: true });
     }
 

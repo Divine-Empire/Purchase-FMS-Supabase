@@ -19,7 +19,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   Table,
   TableBody,
@@ -45,6 +44,8 @@ import {
   ClipboardList,
   History,
   Search,
+  SlidersHorizontal,
+  X,
 } from "lucide-react";
 import {
   Tabs,
@@ -67,14 +68,29 @@ import {
 } from "@/components/ui/command";
 import { Check, ChevronsUpDown } from "lucide-react";
 import { toast } from "sonner";
-import { cn, parseSheetDate, getFmsTimestamp, sortByIndentNumber, canViewPurchaserRecord } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
-import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
+import { loadIndentDropdowns } from "@/lib/indent-dropdowns";
+import { useDebounce } from "@/hooks/use-debounce";
+import { useColumnVisibility } from "@/hooks/use-column-visibility";
+import { ColumnSelector } from "@/components/column-selector";
 import IndentApprovalPending from "./indent-approval-pending";
 import IndentApprovalHistory from "./indent-approval-history";
 
-const columns = [
+const PENDING_COLUMNS = [
+  { key: "indentNumber", label: "Indent", icon: Hash },
+  { key: "plannedDate", label: "Planned", icon: Calendar },
+  { key: "createdBy", label: "Created By", icon: User },
+  { key: "category", label: "Category", icon: FileText },
+  { key: "itemName", label: "Item", icon: Package },
+  { key: "quantity", label: "Qty", icon: Package },
+  { key: "warehouseLocation", label: "Warehouse", icon: Warehouse },
+  { key: "itemCode", label: "Item Code", icon: Hash },
+  { key: "leadTime", label: "Lead Time", icon: Clock },
+] as const;
+
+const HISTORY_COLUMNS = [
   { key: "indentNumber", label: "Indent", icon: Hash },
   { key: "plannedDate", label: "Planned", icon: Calendar },
   { key: "actualDate", label: "Actual", icon: Calendar },
@@ -124,14 +140,21 @@ function Combobox({
           className={cn("w-full justify-between font-normal", !value && "text-muted-foreground")}
           disabled={disabled}
         >
-          {value || placeholder}
+          <span className="truncate">{value || placeholder}</span>
           <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
       <PopoverContent className="w-[--radix-popover-trigger-width] p-0">
         <Command>
           <CommandInput placeholder={searchPlaceholder} />
-          <CommandList>
+          {/* shortcut: stopPropagation keeps mouse-wheel scroll working — Radix Dialog's body
+              scroll-lock otherwise intercepts wheel events before they reach this Popover's
+              portal content, since it renders outside the Dialog's own DOM subtree. */}
+          <CommandList
+            className="max-h-[250px] overflow-y-auto"
+            onWheel={(e) => e.stopPropagation()}
+            onTouchMove={(e) => e.stopPropagation()}
+          >
             <CommandEmpty>
               <div className="py-3 px-4 text-xs text-slate-500">
                 No matching item. Ask an admin to add it under Master &rarr; Items first.
@@ -162,7 +185,6 @@ function Combobox({
 export default function Stage2() {
   const { role, records: recordsAccess } = useAuth();
   const isAdmin = role?.toUpperCase() === "ADMIN";
-  const [sheetRecords, setSheetRecords] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -184,20 +206,16 @@ export default function Stage2() {
   const [purchaserOptions, setPurchaserOptions] = useState<string[]>([]);
 
   useEffect(() => {
-    const fetchDropdownOptions = async () => {
-      try {
-        const res = await fetch(`/api/dropdowns`);
-        const json = await res.json();
-        if (json.success && json.data) {
-          setWarehouseOptions(json.data.warehouseOptions || []);
-          setDropdownData(json.data.dropdownData || []);
-          setPurchaserOptions(json.data.purchaserOptions || []);
-        }
-      } catch (e) {
-        console.error("Error fetching dropdown options:", e);
-      }
+    let cancelled = false;
+    loadIndentDropdowns().then((data) => {
+      if (cancelled) return;
+      setWarehouseOptions(data.warehouseOptions);
+      setDropdownData(data.dropdownData);
+      setPurchaserOptions(data.purchaserOptions);
+    });
+    return () => {
+      cancelled = true;
     };
-    fetchDropdownOptions();
   }, []);
 
   const categoryOptions = useMemo(
@@ -337,6 +355,12 @@ export default function Stage2() {
 
       setOpenResolveNewItemModal(false);
       setNewItemsToResolve([]);
+      if (failures.length < newItemsToResolve.length) {
+        const refreshed = await loadIndentDropdowns(true);
+        setWarehouseOptions(refreshed.warehouseOptions);
+        setDropdownData(refreshed.dropdownData);
+        setPurchaserOptions(refreshed.purchaserOptions);
+      }
       await fetchData();
     } catch (err: any) {
       toast.error(err.message || "Failed to resolve item(s)");
@@ -390,13 +414,19 @@ export default function Stage2() {
     }
   };
 
+  // selectedRecordsMap holds the full row for every selected id, not just its id — needed so
+  // a selection made on one page survives a page change (pendingRows only ever holds the
+  // CURRENT page's rows now that this stage is server-paginated; see
+  // sql-queries/2026-12-21_indent-approval-rpc-pagination.sql). Same pattern as Serial
+  // Generation's selectedRecordsMap.
   const [selectedRecords, setSelectedRecords] = useState<string[]>([]);
+  const [selectedRecordsMap, setSelectedRecordsMap] = useState<Map<string, any>>(new Map());
   const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
   const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
   const [statusFilter, setStatusFilter] = useState<"all" | "approved" | "rejected">("all");
-  // Location (warehouse) filter for the filter bar below — distinct from `warehouseOptions`
-  // above, which backs the Edit History modal's Warehouse Location field.
-  const locationFilterOptions = useWarehouseOptions();
+  // Reuses warehouseOptions from the single deduped section=create-indent fetch above
+  // instead of firing a separate dropdowns?section=warehouses request on mount.
+  const locationFilterOptions = warehouseOptions;
   const [locationFilter, setLocationFilter] = useState("All");
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [approvalForm, setApprovalForm] = useState({
@@ -413,7 +443,7 @@ export default function Stage2() {
     if (isModalOpen) {
       const initial: Record<string, { approvedQty: string; status: string; vendorType: string }> = {};
       selectedRecords.forEach(id => {
-        const item = sheetRecords.find(r => r.id === id);
+        const item = selectedRecordsMap.get(id);
         initial[id] = {
           approvedQty: item?.data.quantity || "",
           status: "approved",
@@ -424,95 +454,106 @@ export default function Stage2() {
     }
   }, [isModalOpen]);
 
-  const fetchData = async (status = statusFilter) => {
-    setIsLoading(true);
-    try {
-      const res = await fetch(`/api/indent-approval?status=${status}&_t=${Date.now()}`);
-      const json = await res.json();
-      if (json.success && Array.isArray(json.data)) {
-        setSheetRecords(json.data);
-      }
-    } catch (e) {
-      console.error("Fetch error:", e);
-    }
-    setIsLoading(false);
-  };
-
-  useEffect(() => {
-    fetchData(statusFilter);
-  }, [statusFilter]);
+  const [pendingRows, setPendingRows] = useState<any[]>([]);
+  const [historyRows, setHistoryRows] = useState<any[]>([]);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [historyCount, setHistoryCount] = useState(0);
+  const [pendingPage, setPendingPage] = useState(1);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [pendingPageSize, setPendingPageSize] = useState(25);
+  const [historyPageSize, setHistoryPageSize] = useState(25);
+  const [refreshNonce, setRefreshNonce] = useState(0);
 
   const [searchTerm, setSearchTerm] = useState("");
+  const debouncedSearch = useDebounce(searchTerm, 400);
 
-  // Purchaser-based record access: only show records this user is allowed to see.
-  const visibleRecords = useMemo(
-    () => sheetRecords.filter((r) => canViewPurchaserRecord(r.data?.purchaser, recordsAccess, role)),
-    [sheetRecords, recordsAccess, role]
-  );
+  // Any filter change invalidates both tabs' current page (server-side filtering/pagination —
+  // see app/api/indent-approval/route.ts's pfms_indent_approval_page/_counts RPCs).
+  useEffect(() => {
+    setPendingPage(1);
+    setHistoryPage(1);
+  }, [debouncedSearch, locationFilter, indentFilter, statusFilter]);
 
-  const matchesLocation = (r: any) =>
-    locationFilter === "All" || r.data.warehouseLocation === locationFilter;
-
-  const pending = useMemo(() => {
-    const records = visibleRecords
-      .filter((r) => r.status === "pending")
-      .filter((r) => {
-        const searchLower = searchTerm.toLowerCase();
-        return (
-          r.data.indentNumber?.toLowerCase().includes(searchLower) ||
-          r.data.itemName?.toLowerCase().includes(searchLower) ||
-          r.data.quantity?.toString().toLowerCase().includes(searchLower) ||
-          r.data.vendorType?.toLowerCase().includes(searchLower)
-        );
+  useEffect(() => {
+    const page = activeTab === "pending" ? pendingPage : historyPage;
+    const pageSize = activeTab === "pending" ? pendingPageSize : historyPageSize;
+    const controller = new AbortController();
+    setIsLoading(true);
+    const qs = new URLSearchParams({
+      tab: activeTab,
+      page: String(page),
+      pageSize: String(pageSize),
+      search: debouncedSearch,
+      location: locationFilter,
+      indentFilter,
+      statusFilter,
+      role: role || "",
+      records: recordsAccess || "",
+    });
+    fetch(`/api/indent-approval?${qs}`, { signal: controller.signal })
+      .then((res) => res.json())
+      .then((json) => {
+        if (!json.success) return;
+        if (activeTab === "pending") setPendingRows(json.data);
+        else setHistoryRows(json.data);
+        setPendingCount(json.pendingCount || 0);
+        setHistoryCount(json.historyCount || 0);
       })
-      .filter(matchesLocation);
-
-    return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [visibleRecords, searchTerm, indentFilter, locationFilter]);
-
-  const history = useMemo(() => {
-    let records = visibleRecords
-      .filter((r) => r.status === "completed")
-      .filter((r) => {
-        const searchLower = searchTerm.toLowerCase();
-        if (!searchLower) return true;
-        return (
-          r.data.indentNumber?.toLowerCase().includes(searchLower) ||
-          r.data.itemName?.toLowerCase().includes(searchLower) ||
-          r.data.quantity?.toString().toLowerCase().includes(searchLower) ||
-          r.data.vendorType?.toLowerCase().includes(searchLower)
-        );
+      .catch((e) => {
+        if (e.name !== "AbortError") console.error("Fetch error:", e);
       })
-      .filter(matchesLocation);
+      .finally(() => setIsLoading(false));
+    return () => controller.abort();
+  }, [activeTab, pendingPage, historyPage, pendingPageSize, historyPageSize, debouncedSearch, locationFilter, indentFilter, statusFilter, role, recordsAccess, refreshNonce]);
 
-    if (statusFilter !== "all") {
-      records = records.filter((r) => r.data.status?.toLowerCase() === statusFilter);
-    }
+  // Bumps refreshNonce to re-fetch the active tab + both counts after a create/update —
+  // kept async (not awaited by its effect) so callers can still `await fetchData()`.
+  const fetchData = async () => {
+    setRefreshNonce((n) => n + 1);
+  };
 
-    return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [visibleRecords, searchTerm, indentFilter, statusFilter, locationFilter]);
-
-  const [selectedColumns, setSelectedColumns] = useState<string[]>(
-    columns.map((c) => c.key)
+  // Column show/hide, persisted per tab (see sql-queries/STAGE_UI_PERFORMANCE_PATTERN.md section 1).
+  const pendingColumnPanel = useColumnVisibility("pfms_indent_approval_cols_pending", PENDING_COLUMNS);
+  const historyColumnPanel = useColumnVisibility("pfms_indent_approval_cols_history", HISTORY_COLUMNS);
+  const columnPanel = activeTab === "pending" ? pendingColumnPanel : historyColumnPanel;
+  const visiblePendingColumnsList = useMemo(
+    () => PENDING_COLUMNS.filter((c) => pendingColumnPanel.visible[c.key] !== false),
+    [pendingColumnPanel.visible]
   );
+  const visibleHistoryColumnsList = useMemo(
+    () => HISTORY_COLUMNS.filter((c) => historyColumnPanel.visible[c.key] !== false),
+    [historyColumnPanel.visible]
+  );
+  const [filterDialogOpen, setFilterDialogOpen] = useState(false);
+  const activeFilterCount = (indentFilter !== "no_filter" ? 1 : 0) +
+    (locationFilter !== "All" ? 1 : 0) +
+    (activeTab === "history" && statusFilter !== "all" ? 1 : 0);
 
-  const toggleRecord = (id: string) => {
+  const toggleRecord = (record: any) => {
     setSelectedRecords((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+      prev.includes(record.id) ? prev.filter((x) => x !== record.id) : [...prev, record.id]
     );
+    setSelectedRecordsMap((prev) => {
+      const next = new Map(prev);
+      if (next.has(record.id)) next.delete(record.id);
+      else next.set(record.id, record);
+      return next;
+    });
   };
 
   const toggleAll = () => {
-    if (selectedRecords.length === pending.length) {
+    if (selectedRecords.length === pendingRows.length) {
       setSelectedRecords([]);
+      setSelectedRecordsMap(new Map());
     } else {
-      setSelectedRecords(pending.map((r) => r.id));
+      setSelectedRecords(pendingRows.map((r) => r.id));
+      setSelectedRecordsMap(new Map(pendingRows.map((r) => [r.id, r])));
     }
   };
 
   useEffect(() => {
     if (selectedRecords.length > 0) {
-      const first = sheetRecords.find((r) => r.id === selectedRecords[0]);
+      const first = selectedRecordsMap.get(selectedRecords[0]);
       if (first) {
         setApprovalForm((prev) => ({
           ...prev,
@@ -521,7 +562,7 @@ export default function Stage2() {
         }));
       }
     }
-  }, [selectedRecords, sheetRecords]);
+  }, [selectedRecords, selectedRecordsMap]);
 
   const updateLineItem = (id: string, field: string, value: string) => {
     setLineItemsData(prev => ({
@@ -589,7 +630,7 @@ export default function Stage2() {
 
   const handleBulkApprove = async () => {
     const recordsToProcess = selectedRecords
-      .map((id) => sheetRecords.find((r) => r.id === id))
+      .map((id) => selectedRecordsMap.get(id))
       .filter((r) => r !== undefined);
 
     if (recordsToProcess.length === 0) return;
@@ -599,6 +640,7 @@ export default function Stage2() {
     setIsSubmitting(false);
 
     setSelectedRecords([]);
+    setSelectedRecordsMap(new Map());
     setApprovalForm({
       status: "",
       approvedQty: "",
@@ -610,9 +652,9 @@ export default function Stage2() {
     setLineItemsData({});
   };
 
-  const selectedItems = pending.filter((r) =>
-    selectedRecords.includes(r.id)
-  );
+  const selectedItems = selectedRecords
+    .map((id) => selectedRecordsMap.get(id))
+    .filter((r) => r !== undefined);
 
   const isFormValid = true;
 
@@ -645,225 +687,223 @@ export default function Stage2() {
     setIsModalOpen(true);
   };
 
-  const ColumnSelector = () => (
-    <Popover>
-      <PopoverTrigger asChild>
-        <Button variant="outline" className="w-40 justify-start border-indigo-150 text-indigo-700 bg-white hover:bg-indigo-50/50 hover:text-indigo-800 shadow-xs">
-          {selectedColumns.length === columns.length
-            ? "All columns"
-            : `${selectedColumns.length} column${selectedColumns.length !== 1 ? "s" : ""
-            } selected`}
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent className="w-40 p-2">
-        <div className="space-y-2">
-          <div className="flex items-center space-x-2 pb-2 border-b">
-            <Checkbox
-              checked={selectedColumns.length === columns.length}
-              onCheckedChange={(c) => {
-                if (c) setSelectedColumns(columns.map((col) => col.key));
-                else setSelectedColumns([]);
-              }}
-            />
-            <Label className="text-sm font-medium">All Columns</Label>
-          </div>
-
-          {columns.map((col) => (
-            <div
-              key={col.key}
-              className="flex items-center space-x-2 py-1"
-            >
-              <Checkbox
-                checked={selectedColumns.includes(col.key)}
-                onCheckedChange={(checked) => {
-                  if (checked) {
-                    setSelectedColumns((prev) => [...prev, col.key]);
-                  } else {
-                    setSelectedColumns((prev) =>
-                      prev.filter((c) => c !== col.key)
-                    );
-                  }
-                }}
-              />
-              <Label className="text-sm">{col.label}</Label>
-            </div>
-          ))}
-        </div>
-      </PopoverContent>
-    </Popover>
-  );
-
   return (
-    <div className="p-6 h-[calc(100vh-2rem)] flex flex-col overflow-hidden">
-      {/* Header Card */}
-      <div className="mb-6 p-6 bg-gradient-to-r from-indigo-50/50 via-blue-50/20 to-white border border-indigo-100/60 rounded-xl shadow-xs shrink-0">
-        <div className="flex flex-col md:flex-row items-center justify-between gap-4">
-          <div className="flex items-center gap-4">
-            <div className="p-3 bg-gradient-to-br from-indigo-500 to-indigo-700 rounded-lg shadow-indigo-100 shadow-xl text-white">
-              <UserCheck className="w-6 h-6" />
-            </div>
-            <div>
-              <h2 className="text-2xl font-extrabold text-indigo-950 tracking-tight">Stage 2: Approval</h2>
-            </div>
-          </div>
-
-          <div className="flex-1 flex items-center justify-end gap-4">
-            <div className="relative w-full max-w-sm">
-              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-indigo-500" />
-              <Input
-                placeholder="Search by Indent No, Item Name..."
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                className="pl-9 bg-white border-indigo-100 focus-visible:ring-indigo-500"
-              />
-            </div>
-
-            <div className="flex items-center gap-3">
-              <Label className="text-sm font-semibold text-indigo-900 hidden md:inline-block">Show Columns:</Label>
-              <ColumnSelector />
-            </div>
-          </div>
-        </div>
-      </div>
-
+    <div className="h-full flex flex-col p-2 sm:p-4 gap-2 bg-background overflow-hidden">
       <Tabs
         value={activeTab}
         onValueChange={(v) => setActiveTab(v as any)}
-        className="w-full flex-1 flex flex-col overflow-hidden"
+        className="w-full flex-1 flex flex-col min-h-0 gap-2"
       >
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-4 shrink-0">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-4 w-full lg:w-auto">
-            <TabsList className="bg-indigo-50/50 p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-indigo-100/50 w-full sm:max-w-md shadow-2xs">
+        <div className="shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <TabsList className="bg-muted p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-border w-full sm:w-auto shadow-2xs">
               <TabsTrigger
                 value="pending"
-                className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
+                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
               >
-                <ClipboardList className="w-5 h-5 opacity-80" />
-                <div className="flex flex-col items-start leading-none gap-1 text-left">
-                  <span className="font-bold">Pending</span>
-                  <span className="text-[10px] opacity-70">Awaiting processing</span>
-                </div>
+                <ClipboardList className="w-5 h-5 opacity-80 shrink-0" />
+                <span className="font-bold">Pending</span>
                 <Badge variant="secondary" className={cn(
                   "px-2.5 py-0.5 font-extrabold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                  activeTab === "pending"
-                    ? "bg-white text-red-600 shadow-xs"
-                    : "bg-red-100 text-red-700"
+                  activeTab === "pending" ? "bg-white text-red-600 shadow-xs" : "bg-red-100 text-red-700"
                 )}>
-                  {pending.length}
+                  {pendingCount}
                 </Badge>
               </TabsTrigger>
               <TabsTrigger
                 value="history"
-                className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
+                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
               >
-                <History className="w-5 h-5 opacity-80" />
-                <div className="flex flex-col items-start leading-none gap-1 text-left">
-                  <span className="font-bold">History</span>
-                  <span className="text-[10px] opacity-70">Completed</span>
-                </div>
+                <History className="w-5 h-5 opacity-80 shrink-0" />
+                <span className="font-bold">History</span>
                 <Badge variant="secondary" className={cn(
                   "px-2.5 py-0.5 font-bold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                  activeTab === "history"
-                    ? "bg-white text-emerald-600 shadow-xs"
-                    : "bg-green-100 text-green-800"
+                  activeTab === "history" ? "bg-white text-emerald-600 shadow-xs" : "bg-green-100 text-green-800"
                 )}>
-                  {history.length}
+                  {historyCount}
                 </Badge>
               </TabsTrigger>
             </TabsList>
 
-            <div className="flex items-center gap-3 shrink-0">
-              <span className="text-sm font-semibold text-slate-700">Indent Wise Filter:</span>
-              <Select value={indentFilter} onValueChange={(val) => setIndentFilter(val as any)}>
-                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
-                  <SelectValue placeholder="No Filter" />
-                </SelectTrigger>
-                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
-                  <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
-                  <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
-                  <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
-                </SelectContent>
-              </Select>
+            <div className="relative w-full sm:flex-1 sm:min-w-[200px] sm:max-w-sm">
+              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-500" />
+              <Input
+                placeholder="Search by Indent No, Item Name..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                className="h-9 pl-9 bg-card border-input focus:ring-ring focus:border-ring"
+              />
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
-              <span className="text-sm font-semibold text-slate-700">Location:</span>
-              <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
-                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
-                  <SelectValue placeholder="All Locations" />
-                </SelectTrigger>
-                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
-                  <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
-                  {locationFilterOptions.map((loc) => (
-                    <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-
-          {selectedRecords.length > 0 && activeTab === "pending" && (
-            <Button
-              onClick={handleOpenApprovalModal}
-              className="bg-gradient-to-r from-emerald-600 to-green-600 hover:from-emerald-700 hover:to-green-700 text-white flex items-center gap-3 px-6 h-[50px] rounded-xl shadow-md shadow-green-100 transition-all hover:scale-[1.01] active:scale-[0.99] font-bold w-full sm:w-auto"
+            <button
+              type="button"
+              onClick={() => setFilterDialogOpen(true)}
+              className="inline-flex h-9 shrink-0 items-center gap-2 rounded-md border border-input bg-card px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
             >
-              <Send className="w-4 h-4" />
-              <span className="text-base">Submit Approval ({selectedRecords.length})</span>
-            </Button>
-          )}
+              <SlidersHorizontal className="h-4 w-4" />
+              Filters
+              {activeFilterCount > 0 && (
+                <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">{activeFilterCount}</span>
+              )}
+            </button>
+
+            <ColumnSelector
+              options={activeTab === "pending" ? PENDING_COLUMNS : HISTORY_COLUMNS}
+              visible={columnPanel.visible}
+              onToggle={columnPanel.toggle}
+              onSelectAll={columnPanel.showAll}
+              onHideAll={() => columnPanel.hideAll()}
+            />
+
+            {selectedRecords.length > 0 && activeTab === "pending" && (
+              <div className="flex items-center gap-2 w-full sm:w-auto sm:ml-auto">
+                <Button
+                  onClick={handleOpenApprovalModal}
+                  className="h-9 px-3 gap-1.5 bg-sidebar-primary hover:bg-sidebar-primary/90 text-sidebar-primary-foreground font-medium transition-colors"
+                >
+                  <Send className="w-4 h-4" />
+                  Submit Approval ({selectedRecords.length})
+                </Button>
+              </div>
+            )}
+          </div>
         </div>
 
+        {filterDialogOpen && (
+          <div
+            className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40 p-4"
+            onClick={() => setFilterDialogOpen(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Filters"
+              className="flex max-h-[90vh] w-full max-w-md flex-col rounded-xl bg-white shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b px-5 py-3.5">
+                <h2 className="text-lg font-semibold text-slate-900">Filters</h2>
+                <button
+                  type="button"
+                  onClick={() => setFilterDialogOpen(false)}
+                  className="rounded-md p-1 text-muted-foreground hover:bg-accent"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+                <div className="space-y-1.5">
+                  <label className="text-sm font-semibold text-slate-700">Indent Wise Filter</label>
+                  <Select value={indentFilter} onValueChange={(val) => setIndentFilter(val as any)}>
+                    <SelectTrigger className="w-full border-input bg-card">
+                      <SelectValue placeholder="No Filter" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="no_filter">No Filter</SelectItem>
+                      <SelectItem value="increasing">Increasing</SelectItem>
+                      <SelectItem value="decreasing">Decreasing</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-sm font-semibold text-slate-700">Location</label>
+                  <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                    <SelectTrigger className="w-full border-input bg-card">
+                      <SelectValue placeholder="All Locations" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="All">All Locations</SelectItem>
+                      {locationFilterOptions.map((loc) => (
+                        <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {activeTab === "history" && (
+                  <div className="space-y-1.5">
+                    <label className="text-sm font-semibold text-slate-700">Status</label>
+                    <Select value={statusFilter} onValueChange={(val) => setStatusFilter(val as any)}>
+                      <SelectTrigger className="w-full border-input bg-card">
+                        <SelectValue placeholder="All" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">All</SelectItem>
+                        <SelectItem value="approved">Approved</SelectItem>
+                        <SelectItem value="rejected">Rejected</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between border-t px-5 py-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIndentFilter("no_filter");
+                    setLocationFilter("All");
+                    setStatusFilter("all");
+                  }}
+                  className="text-sm font-medium text-slate-600 hover:text-slate-900"
+                >
+                  Clear All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilterDialogOpen(false)}
+                  className="h-9 rounded-md bg-primary px-5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* ---------- PENDING ---------- */}
-        <TabsContent value="pending" className="mt-0 flex-1 flex flex-col overflow-hidden">
-          {isLoading ? (
-            <div className="flex flex-col items-center justify-center py-24 bg-white border rounded-lg shadow-sm">
-              <Loader2 className="w-12 h-12 animate-spin text-black mb-4" />
-              <p className="text-lg font-medium text-gray-900">Loading...</p>
-            </div>
-          ) : pending.length === 0 ? (
-            <div className="text-center py-12 text-gray-500">
-              <p className="text-lg">No records found</p>
-            </div>
-          ) : (
-            <IndentApprovalPending
-              pending={pending}
-              selectedRecords={selectedRecords}
-              toggleRecord={toggleRecord}
-              toggleAll={toggleAll}
-              selectedColumns={selectedColumns}
-              columns={columns}
-              registeredItemNames={registeredItemNames}
-              onFixItem={handleOpenFixItem}
-            />
-          )}
+        <TabsContent value="pending" className="mt-0 flex-1 flex flex-col min-h-0 outline-none">
+          <IndentApprovalPending
+            pending={pendingRows}
+            selectedRecords={selectedRecords}
+            toggleRecord={toggleRecord}
+            toggleAll={toggleAll}
+            columns={visiblePendingColumnsList}
+            registeredItemNames={registeredItemNames}
+            onFixItem={handleOpenFixItem}
+            page={pendingPage}
+            pageSize={pendingPageSize}
+            totalCount={pendingCount}
+            onPageChange={setPendingPage}
+            onPageSizeChange={(s) => { setPendingPageSize(s); setPendingPage(1); }}
+            loading={isLoading && activeTab === "pending"}
+          />
         </TabsContent>
 
         {/* ---------- HISTORY ---------- */}
-        <TabsContent value="history" className="mt-0 flex-1 flex flex-col overflow-hidden">
-          {isLoading ? (
-            <div className="flex flex-col items-center justify-center py-24 bg-white border rounded-lg shadow-sm">
-              <Loader2 className="w-12 h-12 animate-spin text-black mb-4" />
-              <p className="text-lg font-medium text-gray-900">Loading History...</p>
-              <p className="text-sm text-gray-500 mt-1">Fetching completed records</p>
-            </div>
-          ) : (
-            <IndentApprovalHistory
-              history={history}
-              selectedColumns={selectedColumns}
-              columns={columns}
-              statusFilter={statusFilter}
-              onStatusFilterChange={setStatusFilter}
-              isAdmin={isAdmin}
-              onEdit={handleOpenEditHistory}
-            />
-          )}
+        <TabsContent value="history" className="mt-0 flex-1 flex flex-col min-h-0 outline-none">
+          <IndentApprovalHistory
+            history={historyRows}
+            columns={visibleHistoryColumnsList}
+            isAdmin={isAdmin}
+            onEdit={handleOpenEditHistory}
+            page={historyPage}
+            pageSize={historyPageSize}
+            totalCount={historyCount}
+            onPageChange={setHistoryPage}
+            onPageSizeChange={(s) => { setHistoryPageSize(s); setHistoryPage(1); }}
+            loading={isLoading && activeTab === "history"}
+          />
         </TabsContent>
       </Tabs>
 
       {/* ------------------- APPROVAL MODAL ------------------- */}
       <Dialog open={isModalOpen} onOpenChange={setIsModalOpen}>
-        <DialogContent className="max-w-4xl w-full p-0 overflow-hidden border-none shadow-2xl rounded-xl border border-indigo-150">
-          <div className="bg-gradient-to-r from-slate-900 to-indigo-950 px-6 py-4 flex items-center justify-between ">
+        <DialogContent className="w-[calc(100%-2rem)] sm:max-w-4xl max-h-[85vh] sm:max-h-[90vh] flex flex-col p-0 overflow-hidden border-none shadow-2xl rounded-xl border border-indigo-150">
+          <div className="shrink-0 bg-gradient-to-r from-slate-900 to-indigo-950 px-4 sm:px-6 py-4 flex items-center justify-between gap-2">
             <div className="flex items-center gap-3 ">
               <div className="p-2 bg-white/10 rounded-lg">
                 <UserCheck className="w-5 h-5 text-white" />
@@ -882,7 +922,7 @@ export default function Stage2() {
             </Badge>
           </div>
 
-          <div className="p-6 space-y-8 bg-slate-50/30">
+          <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6 sm:space-y-8 bg-slate-50/30">
             {/* Selected items summary */}
             <div className="space-y-3">
               <div className="flex items-center justify-between px-1">
@@ -896,7 +936,7 @@ export default function Stage2() {
               </div>
 
               <div className="border border-indigo-100 rounded-xl overflow-hidden bg-white shadow-xs">
-                <div className="max-h-[220px] overflow-y-auto scrollbar-thin scrollbar-thumb-indigo-100">
+                <div className="max-h-[220px] overflow-y-auto overflow-x-auto scrollbar-thin scrollbar-thumb-indigo-100">
                   <Table>
                     <TableHeader className="bg-indigo-50/50 sticky top-0 z-10 border-b border-indigo-100">
                       <TableRow className="hover:bg-transparent border-b border-indigo-100">
@@ -1005,14 +1045,15 @@ export default function Stage2() {
                 </div>
               </div>
 
-              <div className="flex items-center justify-between pt-4 border-t border-indigo-100">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2 pt-4 border-t border-indigo-100">
                 <Button
                   type="button"
                   variant="ghost"
-                  className="px-6 h-11 font-bold text-slate-400 hover:text-indigo-700 border border-transparent hover:border-indigo-100 hover:bg-indigo-50/30 transition-all rounded-lg"
+                  className="w-full sm:w-auto px-6 h-11 font-bold text-slate-400 hover:text-indigo-700 border border-transparent hover:border-indigo-100 hover:bg-indigo-50/30 transition-all rounded-lg"
                   onClick={() => {
                     setIsModalOpen(false);
                     setSelectedRecords([]);
+                    setSelectedRecordsMap(new Map());
                   }}
                 >
                   Discard Changes
@@ -1020,7 +1061,7 @@ export default function Stage2() {
 
                 <Button
                   type="submit"
-                  className={`px-10 h-11 rounded-lg font-bold shadow-md transition-all active:scale-[0.98] ${approvalForm.status === "rejected"
+                  className={`w-full sm:w-auto px-10 h-11 rounded-lg font-bold shadow-md transition-all active:scale-[0.98] ${approvalForm.status === "rejected"
                     ? "bg-rose-600 hover:bg-rose-700 shadow-rose-200/50"
                     : "bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white shadow-md shadow-indigo-200"
                     }`}
@@ -1046,13 +1087,13 @@ export default function Stage2() {
 
       {/* Admin: Edit History record modal */}
       <Dialog open={openEditModal} onOpenChange={setOpenEditModal}>
-        <DialogContent className="max-w-md bg-white">
-          <DialogHeader>
+        <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md max-h-[85vh] flex flex-col p-4 sm:p-6 bg-white">
+          <DialogHeader className="shrink-0">
             <DialogTitle className="text-indigo-950">
               Edit Indent — {editingRecord?.data?.indentNumber}
             </DialogTitle>
           </DialogHeader>
-          <div className="space-y-4 py-2">
+          <div className="flex-1 overflow-y-auto space-y-4 py-2 pr-1 -mr-1">
             <div className="space-y-1.5">
               <Label className="text-xs font-semibold text-slate-700">Category</Label>
               <Combobox
@@ -1102,7 +1143,7 @@ export default function Stage2() {
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label className="text-xs font-semibold text-slate-700">Warehouse Location</Label>
                 <Select
@@ -1134,14 +1175,14 @@ export default function Stage2() {
               </div>
             </div>
           </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setOpenEditModal(false)} disabled={isSavingEdit}>
+          <DialogFooter className="shrink-0 flex-col-reverse sm:flex-row gap-2 pt-2">
+            <Button variant="outline" onClick={() => setOpenEditModal(false)} disabled={isSavingEdit} className="w-full sm:w-auto">
               Cancel
             </Button>
             <Button
               onClick={handleSaveEditHistory}
               disabled={isSavingEdit}
-              className="bg-indigo-600 hover:bg-indigo-700 text-white"
+              className="w-full sm:w-auto bg-indigo-600 hover:bg-indigo-700 text-white"
             >
               {isSavingEdit ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : null}
               Save Changes
@@ -1154,8 +1195,8 @@ export default function Stage2() {
           in Item Master yet, to a real registered item — blocks Submit Approval until done,
           see handleOpenApprovalModal / the red rows in IndentApprovalPending. */}
       <Dialog open={openFixItemModal} onOpenChange={setOpenFixItemModal}>
-        <DialogContent className="max-w-md bg-white">
-          <DialogHeader>
+        <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md max-h-[85vh] flex flex-col p-4 sm:p-6 bg-white">
+          <DialogHeader className="shrink-0">
             <DialogTitle className="text-indigo-950">
               Fix Item — {fixingRecord?.data?.indentNumber}
             </DialogTitle>
@@ -1164,7 +1205,7 @@ export default function Stage2() {
               there first (Master &rarr; Items), or pick the correct, already-registered item below.
             </p>
           </DialogHeader>
-          <div className="space-y-4 py-2">
+          <div className="flex-1 overflow-y-auto space-y-4 py-2 pr-1 -mr-1">
             <div className="space-y-1.5">
               <Label className="text-xs font-semibold text-slate-700">Category</Label>
               <Combobox
@@ -1214,14 +1255,14 @@ export default function Stage2() {
               />
             </div>
           </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setOpenFixItemModal(false)} disabled={isSavingFix}>
+          <DialogFooter className="shrink-0 flex-col-reverse sm:flex-row gap-2 pt-2">
+            <Button variant="outline" onClick={() => setOpenFixItemModal(false)} disabled={isSavingFix} className="w-full sm:w-auto">
               Cancel
             </Button>
             <Button
               onClick={handleSaveFixItem}
               disabled={isSavingFix || !fixFormData.itemName}
-              className="bg-indigo-600 hover:bg-indigo-700 text-white"
+              className="w-full sm:w-auto bg-indigo-600 hover:bg-indigo-700 text-white"
             >
               {isSavingFix ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : null}
               Save &amp; Re-map
@@ -1235,8 +1276,8 @@ export default function Stage2() {
           Item Code gets generated server-side on save (see handleSaveResolveNewItems /
           app/api/indent-approval/route.ts's "resolveNewItem" action). */}
       <Dialog open={openResolveNewItemModal} onOpenChange={setOpenResolveNewItemModal}>
-        <DialogContent className="max-w-lg bg-white">
-          <DialogHeader>
+        <DialogContent className="w-[calc(100%-2rem)] sm:max-w-lg max-h-[85vh] flex flex-col p-4 sm:p-6 bg-white">
+          <DialogHeader className="shrink-0">
             <DialogTitle className="text-indigo-950">
               Resolve New Item{newItemsToResolve.length > 1 ? "s" : ""}
             </DialogTitle>
@@ -1246,11 +1287,11 @@ export default function Stage2() {
               {newItemsToResolve.length > 1 ? "each" : "it"}; an Item Code will be generated automatically.
             </p>
           </DialogHeader>
-          <div className="space-y-4 py-2 max-h-[50vh] overflow-y-auto">
+          <div className="flex-1 space-y-4 py-2 overflow-y-auto pr-1 -mr-1">
             {newItemsToResolve.map((row) => (
               <div key={row.itemName} className="space-y-3 p-3 rounded-lg border border-indigo-100 bg-indigo-50/20">
-                <p className="text-sm font-semibold text-slate-800">{row.itemName}</p>
-                <div className="grid grid-cols-2 gap-3">
+                <p className="text-sm font-semibold text-slate-800 break-words">{row.itemName}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label className="text-xs font-semibold text-slate-700">Category</Label>
                     <Input
@@ -1282,14 +1323,14 @@ export default function Stage2() {
               </div>
             ))}
           </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setOpenResolveNewItemModal(false)} disabled={isSavingResolve}>
+          <DialogFooter className="shrink-0 flex-col-reverse sm:flex-row gap-2 pt-2">
+            <Button variant="outline" onClick={() => setOpenResolveNewItemModal(false)} disabled={isSavingResolve} className="w-full sm:w-auto">
               Cancel
             </Button>
             <Button
               onClick={handleSaveResolveNewItems}
               disabled={isSavingResolve}
-              className="bg-indigo-600 hover:bg-indigo-700 text-white"
+              className="w-full sm:w-auto bg-indigo-600 hover:bg-indigo-700 text-white"
             >
               {isSavingResolve ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : null}
               Generate Code &amp; Save

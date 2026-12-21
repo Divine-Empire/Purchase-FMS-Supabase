@@ -13,7 +13,7 @@ import { STAGES, MASTER_SUB_STAGES, isStageAccessGranted } from "@/lib/constants
 import { SIDEBAR_COUNTS_INVALIDATED_EVENT } from "@/lib/sidebar-events";
 
 export default function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (v: boolean) => void }) {
-  const { pageAccess, role, records, logout } = useAuth();
+  const { pageAccess, role, records, logout, isLoading: authLoading } = useAuth();
   const pathname = usePathname();
   // Auto-expanded whenever a Master sub-page is open (e.g. on a hard refresh landing
   // directly on /stages/master/items), same as SSS/LTO's Master nav group.
@@ -51,6 +51,9 @@ export default function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsO
   // with stale counts after a newer one (e.g. from a role/records change)
   // has already completed.
   const latestRequestIdRef = useRef(0);
+  // Tracks the last role/records fetched so React Strict Mode's dev double-mount
+  // doesn't fire a duplicate /api/dashboard?fields=counts request on initial load.
+  const lastFetchedAuthKeyRef = useRef<string | null>(null);
 
   const handleLogout = () => {
     logout();
@@ -119,9 +122,13 @@ export default function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsO
   // on mount, on role/records change, or via the invalidation event below —
   // no interval, no polling, no automatic refresh on tab visibility.
   useEffect(() => {
+    if (authLoading) return;
+    const authKey = `${role || ""}|${records || ""}`;
+    if (lastFetchedAuthKeyRef.current === authKey) return;
+    lastFetchedAuthKeyRef.current = authKey;
     fetchCounts();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [role, records]);
+  }, [authLoading, role, records]);
 
   // Keep the Master group expanded while any of its sub-pages is active, so navigating
   // between e.g. Items and Vendors (client-side) never collapses it out from under the user.

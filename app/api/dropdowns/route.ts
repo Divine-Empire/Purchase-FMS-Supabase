@@ -298,6 +298,7 @@ export async function GET(request: Request) {
           createdByOptions: getOptions("Created By"),
           warehouseOptions: getOptions("Wharehouse"),
           uomOptions: getOptions("UOM"),
+          purchaserOptions: getOptions("Purchaser"),
           dropdownData,
         },
       });

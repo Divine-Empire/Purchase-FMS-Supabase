@@ -264,6 +264,12 @@ export async function GET(request: Request) {
       });
     }
 
+    // Lean approver list for Vendor Negotiation (~150 B) — replaces downloading ~1.96 MB.
+    if (section === "negotiation-options") {
+      const approvedByOptions = await fetchDropdownCategoryOptions("Approved By");
+      return NextResponse.json({ success: true, data: { approvedByOptions } });
+    }
+
     // Lean vendor names + payment terms for Update 3 Vendors — avoids downloading the full
     // ~1.96 MB no-section payload (and its 5k+ lto_items catalog).
     if (section === "update-3-vendors-options") {

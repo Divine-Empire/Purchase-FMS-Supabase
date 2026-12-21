@@ -3,137 +3,111 @@ import { supabase } from "@/utils/supabase/server";
 import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
 
-// Short-lived in-memory cache for this stage's raw fetch (indents + cancellations) —
-// same pattern as app/api/dashboard/route.ts. 45s TTL means bursts of GETs within that
-// window (same warm instance) reuse the already-fetched data instead of re-querying
-// Supabase. Cleared on a successful write below so a user's own change is reflected
-// immediately on their next load, instead of waiting out the TTL.
-const NEGOTIATION_CACHE_TTL_MS = 45_000;
-let negotiationRawCache: { indents: any[]; cancelledNos: Set<string>; expiresAt: number } | null = null;
-
-async function fetchRawNegotiationData() {
-  // Fetch parent indents with inner join on update-3-vendors to ensure they completed
-  // Stage 3. Paginated in 1000-row pages — pfms_update-3-vendors already exceeds
-  // PostgREST's default 1000-row cap, so an unpaginated select here was silently
-  // dropping the oldest indents (same bypass pattern as app/api/dashboard/route.ts).
-  const indents: any[] = [];
-  {
-    let page = 0;
-    const pageSize = 1000;
-    let hasMore = true;
-    while (hasMore) {
-      const { data: pageIndents, error } = await supabase
-        .from("pfms_indent_generation")
-        .select(`
-          *,
-          approval:pfms_indent-approval (
-            approvedQty
-          ),
-          update3Vendors:pfms_update-3-vendors!inner(*),
-          negotiation:pfms_negotiation(*)
-        `)
-        .order("timestamp", { ascending: false })
-        .range(page * pageSize, (page + 1) * pageSize - 1);
-
-      if (error) throw error;
-      if (!pageIndents || pageIndents.length === 0) {
-        hasMore = false;
-      } else {
-        indents.push(...pageIndents);
-        hasMore = pageIndents.length === pageSize;
-        page++;
-      }
-    }
-  }
-
-  // Fetch cancellations
-  const { data: cancelledList } = await supabase
-    .from("pfms_order-cancellation")
-    .select("indentNo");
-  const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-  return { indents, cancelledNos };
+// Shared filter params for both RPCs so tab badges and rows always agree.
+// See sql-queries/2026-12-21_negotiation-rpc-pagination.sql.
+function feedFilterParams(params: URLSearchParams) {
+  const search = (params.get("search") || "").trim();
+  const location = params.get("location") || "All";
+  const role = params.get("role") || "";
+  const records = params.get("records") || "";
+  const access = (records || "ALL").trim().toUpperCase();
+  return {
+    p_role: role,
+    p_access: role.toUpperCase() === "ADMIN" ? "ALL" : access,
+    p_location: location,
+    p_search: search || null,
+  };
 }
 
-export async function GET() {
+function mapRpcRow(row: any) {
+  const hasNegotiation = row.status === "completed";
+  return {
+    id: row.id,
+    dbId: row.db_id,
+    rowIndex: null,
+    stage: 4,
+    status: row.status,
+    createdAt: row.createdAt,
+    history: hasNegotiation ? [{ stage: 4, date: row.actual3 || row.createdAt, data: {} }] : [],
+    data: {
+      indentNumber: row.indentNumber,
+      timestamp: row.timestamp,
+      itemName: row.itemName || "",
+      quantity: row.quantity ?? 0,
+      planned3: row.planned3,
+      actual3: row.actual3 || null,
+      delay3: null,
+      vendor1Name: row.vendor1Name || "",
+      vendor1Rate: row.vendor1Rate ?? "",
+      vendor1Terms: row.vendor1Terms || "",
+      vendor1DeliveryDate: row.vendor1DeliveryDate || "",
+      vendor1WarrantyType: row.vendor1WarrantyType || "",
+      vendor1WarrantyFrom: row.vendor1WarrantyFrom || "",
+      vendor1WarrantyTo: row.vendor1WarrantyTo || "",
+      vendor1Attachment: row.vendor1Attachment || "",
+      vendor2Name: row.vendor2Name || "",
+      vendor2Rate: row.vendor2Rate ?? "",
+      vendor2Terms: row.vendor2Terms || "",
+      vendor2DeliveryDate: row.vendor2DeliveryDate || "",
+      vendor2WarrantyType: row.vendor2WarrantyType || "",
+      vendor2WarrantyFrom: row.vendor2WarrantyFrom || "",
+      vendor2WarrantyTo: row.vendor2WarrantyTo || "",
+      vendor2Attachment: row.vendor2Attachment || "",
+      vendor3Name: row.vendor3Name || "",
+      vendor3Rate: row.vendor3Rate ?? "",
+      vendor3Terms: row.vendor3Terms || "",
+      vendor3DeliveryDate: row.vendor3DeliveryDate || "",
+      vendor3WarrantyType: row.vendor3WarrantyType || "",
+      vendor3WarrantyFrom: row.vendor3WarrantyFrom || "",
+      vendor3WarrantyTo: row.vendor3WarrantyTo || "",
+      vendor3Attachment: row.vendor3Attachment || "",
+      selectedVendor: row.selectedVendorName || "",
+      selectedVendorName: row.selectedVendorName || "",
+      finalApprovedBy: row.finalApprovedBy || "",
+      negotiationRemarks: row.negotiationRemarks || "",
+      purchaser: row.purchaser || null,
+      warehouseLocation: row.warehouseLocation || "",
+    },
+  };
+}
+
+export async function GET(request: NextRequest) {
   try {
-    let raw: { indents: any[]; cancelledNos: Set<string> };
-    if (negotiationRawCache && negotiationRawCache.expiresAt > Date.now()) {
-      raw = negotiationRawCache;
-    } else {
-      raw = await fetchRawNegotiationData();
-      negotiationRawCache = { ...raw, expiresAt: Date.now() + NEGOTIATION_CACHE_TTL_MS };
+    const { searchParams: params } = new URL(request.url);
+    const tab = params.get("tab") === "history" ? "completed" : "pending";
+    const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(params.get("pageSize") || "25", 10) || 25));
+    const indentFilter = params.get("indentFilter") || "no_filter";
+    const feedParams = feedFilterParams(params);
+
+    const { data: countsRow, error: countsError } = await supabase
+      .rpc("pfms_negotiation_counts", feedParams)
+      .single();
+    if (countsError) throw countsError;
+
+    const pendingCount = Number((countsRow as any)?.pending_count) || 0;
+    const historyCount = Number((countsRow as any)?.history_count) || 0;
+
+    if (params.get("counts") === "true") {
+      return NextResponse.json({ success: true, pendingCount, historyCount });
     }
-    const { indents, cancelledNos } = raw;
 
-    const mappedData = indents
-      .map((row: any) => {
-        const vendorArray = row.update3Vendors;
-        const vendorData = Array.isArray(vendorArray) ? (vendorArray[0] || {}) : (vendorArray || {});
+    const { data: rows, error } = await supabase.rpc("pfms_negotiation_page", {
+      ...feedParams,
+      p_tab: tab,
+      p_sort_desc: indentFilter === "decreasing",
+      p_limit: pageSize,
+      p_offset: (page - 1) * pageSize,
+    });
+    if (error) throw error;
 
-        const approvalArray = row.approval;
-        const approval = Array.isArray(approvalArray) ? (approvalArray[0] || {}) : (approvalArray || {});
-
-        const negotiationArray = row.negotiation;
-        const hasNegotiation = Array.isArray(negotiationArray) ? negotiationArray.length > 0 : !!negotiationArray;
-        const negotiationData = hasNegotiation ? (Array.isArray(negotiationArray) ? negotiationArray[0] : negotiationArray) : {};
-
-        const status = hasNegotiation ? "completed" : "pending";
-
-        return {
-          id: `${row.indentNo}-${vendorData.id}`,
-          dbId: vendorData.id,
-          rowIndex: null,
-          stage: 4,
-          status: status,
-          createdAt: vendorData.timestamp, // actual completion date of Stage 3
-          history: hasNegotiation ? [{ stage: 4, date: negotiationData.timestamp || vendorData.timestamp, data: {} }] : [],
-          data: {
-            indentNumber: row.indentNo,
-            timestamp: row.timestamp || vendorData.timestamp,
-            itemName: row.itemName || "",
-            quantity: approval.approvedQty || 0, // approvedQty from Stage 2
-            planned3: vendorData.plannedNegotiation, // plannedNegotiation from update-3-vendors table
-            actual3: hasNegotiation ? negotiationData.timestamp : null, // actual negotiation date
-            delay3: null,
-
-            // Vendor comparison fields for display/selection
-            vendor1Name: vendorData.vendor1Name || "",
-            vendor1Rate: vendorData.vendor1Rate || "",
-            vendor1Terms: vendorData.vendor1Terms || "",
-            vendor1DeliveryDate: vendorData.vendor1DeliveryDate || "",
-            vendor1Attachment: vendorData.vendor1Attachment || "",
-
-            vendor2Name: vendorData.vendor2Name || "",
-            vendor2Rate: vendorData.vendor2Rate || "",
-            vendor2Terms: vendorData.vendor2Terms || "",
-            vendor2DeliveryDate: vendorData.vendor2DeliveryDate || "",
-            vendor2Attachment: vendorData.vendor2Attachment || "",
-
-            vendor3Name: vendorData.vendor3Name || "",
-            vendor3Rate: vendorData.vendor3Rate || "",
-            vendor3Terms: vendorData.vendor3Terms || "",
-            vendor3DeliveryDate: vendorData.vendor3DeliveryDate || "",
-            vendor3Attachment: vendorData.vendor3Attachment || "",
-
-            // Negotiation fields
-            selectedVendor: hasNegotiation ? (negotiationData.selectedVendorName || "") : "",
-            selectedVendorName: hasNegotiation ? (negotiationData.selectedVendorName || "") : "",
-            finalApprovedBy: hasNegotiation ? (negotiationData.finalApprovedBy || "") : "",
-            negotiationRemarks: hasNegotiation ? (negotiationData.negotiationRemarks || "") : "",
-            purchaser: row.purchaser || null,
-            warehouseLocation: row.warehouseLocation || ""
-          }
-        };
-      })
-      .filter((row: any) => {
-        if (row.status === "pending" && cancelledNos.has(row.data.indentNumber)) {
-          return false;
-        }
-        return true;
-      });
-
-    return NextResponse.json({ success: true, data: mappedData });
+    return NextResponse.json({
+      success: true,
+      data: (rows || []).map(mapRpcRow),
+      totalCount: tab === "pending" ? pendingCount : historyCount,
+      pendingCount,
+      historyCount,
+    });
   } catch (error: any) {
     console.error("Error fetching negotiations:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -152,15 +126,11 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ success: false, error: "No records to process" }, { status: 400 });
       }
 
-      // 1. Calculate planned time for po-entry
       const now = getLocalTimestamp();
       const plannedPOEntry = await calculatePlannedTime("po-entry");
 
-      // 2. Prepare negotiation records
       const negotiationsToInsert = idsToProcess.map((recordId: string) => {
-        // Robustly parse indentNo and UUID based on UUID's 36-char fixed length
         const recordIndentNo = recordId.length > 36 ? recordId.substring(0, recordId.length - 37) : recordId;
-
         return {
           id: randomUUID(),
           indentNo: recordIndentNo,
@@ -170,7 +140,7 @@ export async function POST(request: NextRequest) {
           plannedPOEntry,
           timestamp: now,
           createdAt: now,
-          updatedAt: now
+          updatedAt: now,
         };
       });
 
@@ -180,7 +150,6 @@ export async function POST(request: NextRequest) {
 
       if (insertError) throw insertError;
 
-      negotiationRawCache = null;
       return NextResponse.json({ success: true });
     }
 

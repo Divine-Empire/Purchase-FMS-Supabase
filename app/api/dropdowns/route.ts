@@ -264,6 +264,45 @@ export async function GET(request: Request) {
       });
     }
 
+    // Lightweight payload for the Create Indent form (stage-pages/create-indent/
+    // create-indent-pending.tsx): just the 3 small dropdown categories it needs plus a
+    // trimmed item catalog projection (code/category/name/purchaser only, not the full
+    // ~5000-row `items`/`vendors`/`responsiblePersons`/`holidays` payload the no-`section`
+    // request below returns). Cuts that request from ~1.9MB to a few hundred KB.
+    if (section === "create-indent") {
+      const [dropdownRows, itemRows] = await Promise.all([
+        fetchAllRows("pfms_dropdown", "category, value"),
+        fetchAllRows("lto_items", "item_code, item_name, lto_item_commons(item_category, purchaser)", ltoSupabase),
+      ]);
+      const optionsByCategory: Record<string, string[]> = {};
+      for (const row of dropdownRows as any[]) {
+        const cat = row.category?.trim();
+        const val = row.value?.trim();
+        if (!cat || !val) continue;
+        if (!optionsByCategory[cat]) optionsByCategory[cat] = [];
+        if (!optionsByCategory[cat].includes(val)) optionsByCategory[cat].push(val);
+      }
+      const getOptions = (category: string) => optionsByCategory[category] || [];
+      const dropdownData = itemRows
+        .map(withCommonFields)
+        .filter((r: any) => r.item_name)
+        .map((r: any) => ({
+          itemCode: (r.item_code || "").trim(),
+          category: (r.item_category || "").trim(),
+          itemName: (r.item_name || "").trim(),
+          purchaser: (r.purchaser || "").trim(),
+        }));
+      return NextResponse.json({
+        success: true,
+        data: {
+          createdByOptions: getOptions("Created By"),
+          warehouseOptions: getOptions("Wharehouse"),
+          uomOptions: getOptions("UOM"),
+          dropdownData,
+        },
+      });
+    }
+
     if (section === "items") {
       // Server-side search + pagination — mirrors Lead-To-Order-Supabase-New's own Master >
       // Items list (src/pages/Master/Items.jsx): the Items Master tab fetches one block of

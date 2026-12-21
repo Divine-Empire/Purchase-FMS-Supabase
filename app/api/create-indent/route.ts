@@ -88,70 +88,90 @@ async function findUnregisteredItems(items: { itemName: string; category: string
   return missing;
 }
 
-export async function GET() {
-  try {
-    // Fetch all indents and join with indent-approval (1-to-1 relation)
-    const { data: indents, error } = await supabase
-      .from("pfms_indent_generation")
-      .select("*, approval:pfms_indent-approval(*)")
-      .order("timestamp", { ascending: false });
+// Builds the shared filter params for both pfms_create_indent_page and _counts — one place
+// so the tab badge counts and the actual paginated rows can never disagree. See
+// sql-queries/2026-12-20_create-indent-view-to-rpc.sql for the function definitions and
+// sql-queries/STAGE_UI_PERFORMANCE_PATTERN.md for the pattern this follows (Serial Generation).
+function feedFilterParams(params: URLSearchParams) {
+  const search = (params.get("search") || "").trim();
+  const location = params.get("location") || "All";
+  const role = params.get("role") || "";
+  const records = params.get("records") || "";
+  const access = (records || "ALL").trim().toUpperCase();
+  return {
+    p_role: role,
+    p_access: role.toUpperCase() === "ADMIN" ? "ALL" : access,
+    p_location: location,
+    p_search: search || null,
+  };
+}
 
+function mapRpcRow(row: any) {
+  return {
+    id: `${row.indentNo}-${row.db_id}`,
+    dbId: row.db_id,
+    rowIndex: null,
+    stage: 1,
+    status: row.status,
+    createdAt: row.created_at,
+    history: row.has_approval ? [{ stage: 1, date: row.approval_timestamp || row.created_at, data: {} }] : [],
+    data: {
+      indentNumber: row.indentNo,
+      createdBy: row.createdBy,
+      category: row.category,
+      warehouseLocation: row.warehouseLocation,
+      leadTime: row.leadTime,
+      itemName: row.itemName,
+      quantity: row.effective_quantity,
+      itemCode: row.itemCode,
+      uom: row.uom || "",
+      status: row.effective_status,
+      remarks: row.effective_remarks,
+      attachment: row.effective_attachment,
+      purchaser: row.purchaser || null,
+    },
+  };
+}
+
+export async function GET(request: NextRequest) {
+  try {
+    const { searchParams: params } = new URL(request.url);
+    const tab = (params.get("tab") === "history" ? "completed" : params.get("tab")) || "pending";
+    const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
+    const pageSize = Math.max(1, parseInt(params.get("pageSize") || "25", 10) || 25);
+    const indentFilter = params.get("indentFilter") || "no_filter";
+    const feedParams = feedFilterParams(params);
+
+    if (params.get("counts") === "true") {
+      const { data: countsRow, error } = await supabase.rpc("pfms_create_indent_counts", feedParams).single();
+      if (error) throw error;
+      return NextResponse.json({
+        success: true,
+        pendingCount: (countsRow as any)?.pending_count || 0,
+        historyCount: (countsRow as any)?.completed_count || 0,
+      });
+    }
+
+    const { data: countsRow, error: countsError } = await supabase.rpc("pfms_create_indent_counts", feedParams).single();
+    if (countsError) throw countsError;
+    const totalCount = (tab === "pending" ? (countsRow as any)?.pending_count : (countsRow as any)?.completed_count) || 0;
+
+    const { data: rows, error } = await supabase.rpc("pfms_create_indent_page", {
+      ...feedParams,
+      p_tab: tab,
+      p_sort_desc: indentFilter === "decreasing",
+      p_limit: pageSize,
+      p_offset: (page - 1) * pageSize,
+    });
     if (error) throw error;
 
-    // Fetch cancellations
-    const { data: cancelledList } = await supabase
-      .from("pfms_order-cancellation")
-      .select("indentNo");
-    const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-    const mappedData = indents
-      .map((row: any) => {
-        // Supabase left-joins return arrays of relations, so row.approval is an array
-        const approvalArray = row.approval;
-        const hasApproval = Array.isArray(approvalArray) ? approvalArray.length > 0 : !!approvalArray;
-        const approvalData = hasApproval ? (Array.isArray(approvalArray) ? approvalArray[0] : approvalArray) : {};
-
-        // Determine status: completed if approval exists
-        const status = hasApproval ? "completed" : "pending";
-
-        return {
-          id: `${row.indentNo}-${row.id}`,
-          dbId: row.id,
-          rowIndex: null, // Spreadsheet specific - not needed for Supabase
-          stage: 1,
-          status: status,
-          createdAt: row.timestamp,
-          history: hasApproval ? [{ stage: 1, date: approvalData.timestamp || row.timestamp, data: {} }] : [],
-          data: {
-            indentNumber: row.indentNo,
-            createdBy: row.createdBy,
-            category: row.category,
-            warehouseLocation: row.warehouseLocation,
-            leadTime: row.leadTime,
-            itemName: row.itemName,
-            // If approved, use approvedQty from approval, else use requested quantity
-            quantity: hasApproval && approvalData.approvedQty !== null ? approvalData.approvedQty : row.quantity,
-            itemCode: row.itemCode,
-            uom: row.uom || "",
-            // If approved, use status from approval, else use generation status
-            status: hasApproval ? (approvalData.status || "approved") : "pending",
-            remarks: hasApproval && approvalData.remarks ? approvalData.remarks : row.remarks,
-            attachment: hasApproval && approvalData.imgOptional ? approvalData.imgOptional : (row.attachment || ""),
-            purchaser: row.purchaser || null
-          }
-        };
-      })
-      .filter((row: any) => {
-        if (row.data.indentNumber?.startsWith("IN-DIR-") || row.data.category === "Direct") {
-          return false;
-        }
-        if (row.status === "pending" && cancelledNos.has(row.data.indentNumber)) {
-          return false;
-        }
-        return true;
-      });
-
-    return NextResponse.json({ success: true, data: mappedData });
+    return NextResponse.json({
+      success: true,
+      data: (rows || []).map(mapRpcRow),
+      totalCount,
+      pendingCount: (countsRow as any)?.pending_count || 0,
+      historyCount: (countsRow as any)?.completed_count || 0,
+    });
   } catch (error: any) {
     console.error("Error fetching indents:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });

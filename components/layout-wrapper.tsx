@@ -5,7 +5,7 @@ import Sidebar from "@/components/sidebar";
 import GlobalNav from "@/components/global-nav";
 import Footer from "@/components/footer";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { STAGES, isStageAccessGranted } from "@/lib/constants";
 
@@ -13,6 +13,7 @@ export default function LayoutWrapper({ children }: { children: React.ReactNode 
     const { isAuthenticated, isLoading, pageAccess, role } = useAuth();
     const pathname = usePathname();
     const router = useRouter();
+    const [sidebarOpen, setSidebarOpen] = useState(false);
 
     useEffect(() => {
         if (isLoading) return;
@@ -60,9 +61,9 @@ export default function LayoutWrapper({ children }: { children: React.ReactNode 
 
     return (
         <div className="flex h-screen bg-background overflow-hidden">
-            <Sidebar />
-            <div className="flex flex-col flex-1 min-w-0 pt-16 lg:pt-0">
-                <GlobalNav />
+            <Sidebar isOpen={sidebarOpen} setIsOpen={setSidebarOpen} />
+            <div className="flex flex-col flex-1 min-w-0">
+                <GlobalNav onOpenSidebar={() => setSidebarOpen(true)} />
                 <main className="flex-1 overflow-auto">
                     {children}
                 </main>

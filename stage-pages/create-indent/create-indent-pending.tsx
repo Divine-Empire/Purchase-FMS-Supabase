@@ -2,7 +2,8 @@
 
 import React, { useState, useEffect, useMemo } from "react";
 import { useWorkflow } from "@/lib/workflow-context";
-import { StageTable } from "@/components/stages/stage-table";
+import PaginatedTable from "@/components/paginated-table";
+import { renderIndentCell } from "./create-indent";
 import {
   Dialog,
   DialogContent,
@@ -40,11 +41,57 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 
+// Module-scope cache + in-flight dedupe (same pattern as hooks/use-warehouse-options.ts):
+// this form data is identical for every user/session, so fetch it once per page load no
+// matter how many times the create/edit modal opens, and share one in-flight request across
+// concurrent openers instead of firing a duplicate network call each time.
+type CreateIndentDropdowns = {
+  createdByOptions: string[];
+  warehouseOptions: string[];
+  uomOptions: string[];
+  dropdownData: Array<{ itemCode: string; category: string; itemName: string }>;
+};
+let cachedDropdowns: CreateIndentDropdowns | null = null;
+let dropdownsInFlight: Promise<CreateIndentDropdowns> | null = null;
+
+async function loadCreateIndentDropdowns(): Promise<CreateIndentDropdowns> {
+  if (cachedDropdowns) return cachedDropdowns;
+  if (!dropdownsInFlight) {
+    dropdownsInFlight = fetch("/api/dropdowns?section=create-indent")
+      .then((res) => res.json())
+      .then((json) => {
+        const data: CreateIndentDropdowns = json?.success
+          ? {
+              createdByOptions: json.data.createdByOptions || [],
+              warehouseOptions: json.data.warehouseOptions || [],
+              uomOptions: json.data.uomOptions || [],
+              dropdownData: json.data.dropdownData || [],
+            }
+          : { createdByOptions: [], warehouseOptions: [], uomOptions: [], dropdownData: [] };
+        cachedDropdowns = data;
+        return data;
+      })
+      .catch((e) => {
+        console.error("Error fetching dropdown options:", e);
+        dropdownsInFlight = null;
+        return { createdByOptions: [], warehouseOptions: [], uomOptions: [], dropdownData: [] };
+      });
+  }
+  return dropdownsInFlight;
+}
+
 interface CreateIndentPendingProps {
   pending: any[];
   fetchData: () => Promise<void>;
   openCreateModal: boolean;
   setOpenCreateModal: (open: boolean) => void;
+  columns: readonly { readonly key: string; readonly label: string }[];
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (pageSize: number) => void;
+  loading?: boolean;
 }
 
 // Defined at module scope (not inside CreateIndentPending) so its identity stays stable
@@ -79,16 +126,25 @@ function Combobox({
           className={cn("w-full justify-between font-normal", !value && "text-muted-foreground")}
           disabled={disabled}
         >
-          {value
-            ? options.find((option) => option === value) || value
-            : placeholder}
+          <span className="truncate">
+            {value
+              ? options.find((option) => option === value) || value
+              : placeholder}
+          </span>
           <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
       <PopoverContent className="w-[--radix-popover-trigger-width] p-0">
         <Command>
           <CommandInput placeholder={searchPlaceholder} />
-          <CommandList>
+          {/* shortcut: stopPropagation keeps mouse-wheel scroll working — Radix Dialog's body
+              scroll-lock otherwise intercepts wheel events before they reach this Popover's
+              portal content, since it renders outside the Dialog's own DOM subtree. */}
+          <CommandList
+            className="max-h-[250px] overflow-y-auto"
+            onWheel={(e) => e.stopPropagation()}
+            onTouchMove={(e) => e.stopPropagation()}
+          >
             <CommandEmpty>
               {/* Selection is restricted to existing Item Master entries — no inline
                   "create new" here. A missing item has to be added by an admin on the
@@ -130,6 +186,13 @@ export default function CreateIndentPending({
   fetchData,
   openCreateModal,
   setOpenCreateModal,
+  columns,
+  page,
+  pageSize,
+  totalCount,
+  onPageChange,
+  onPageSizeChange,
+  loading,
 }: CreateIndentPendingProps) {
   const { setIndentCounter } = useWorkflow();
 
@@ -188,23 +251,29 @@ export default function CreateIndentPending({
   // Fetch dropdown data for Category (D), Item Name (E), Item Code (C)
   const [dropdownData, setDropdownData] = useState<Array<{ itemCode: string; category: string; itemName: string }>>([]);
 
+  // Lazy: only fetched the first time the Create or Edit modal is actually opened, not on
+  // every pending-list page view — most visits never open either modal.
   useEffect(() => {
-    const fetchDropdownOptions = async () => {
-      try {
-        const res = await fetch(`/api/dropdowns`);
-        const json = await res.json();
-        if (json.success && json.data) {
-          setCreatedByOptions(json.data.createdByOptions || []);
-          setWarehouseOptions(json.data.warehouseOptions || []);
-          setUomOptions(json.data.uomOptions || []);
-          setDropdownData(json.data.dropdownData || []);
-        }
-      } catch (e) {
-        console.error("Error fetching dropdown options:", e);
-      }
+    if (!openCreateModal && !editOpen) return;
+    if (cachedDropdowns) {
+      setCreatedByOptions(cachedDropdowns.createdByOptions);
+      setWarehouseOptions(cachedDropdowns.warehouseOptions);
+      setUomOptions(cachedDropdowns.uomOptions);
+      setDropdownData(cachedDropdowns.dropdownData);
+      return;
+    }
+    let cancelled = false;
+    loadCreateIndentDropdowns().then((data) => {
+      if (cancelled) return;
+      setCreatedByOptions(data.createdByOptions);
+      setWarehouseOptions(data.warehouseOptions);
+      setUomOptions(data.uomOptions);
+      setDropdownData(data.dropdownData);
+    });
+    return () => {
+      cancelled = true;
     };
-    fetchDropdownOptions();
-  }, []);
+  }, [openCreateModal, editOpen]);
 
   const categoryOptions = useMemo(() => [...new Set(dropdownData.map(item => item.category))].filter(Boolean), [dropdownData]);
 
@@ -463,98 +532,136 @@ export default function CreateIndentPending({
   };
 
   return (
-    <div className="mt-0 outline-none flex-1 flex flex-col overflow-hidden">
-      <StageTable
-        title=""
-        stage={1}
-        pending={pending}
-        history={[]}
-        onSelectRecord={(record) => handleEditRecord(record)}
-        showPending={true}
-        hideTableTitle={true}
-        columns={[
-          { key: "indentNumber", label: "Indent" },
-          { key: "createdBy", label: "Created By" },
-          { key: "category", label: "Category" },
-          { key: "warehouseLocation", label: "Warehouse" },
-          { key: "leadTime", label: "Lead Time" },
-          { key: "itemName", label: "Item" },
-          { key: "quantity", label: "Qty" },
-          { key: "uom", label: "UOM" },
-          { key: "itemCode", label: "Item Code" },
-          { key: "status", label: "Status" },
-          { key: "attachment", label: "Attachment" },
-        ]}
+    <div className="mt-0 outline-none h-full flex flex-col overflow-hidden">
+      <PaginatedTable
+        items={pending}
+        getRowKey={(rec: any) => rec.id}
+        recordLabel="records"
+        pageSizeOptions={[25, 50, 100]}
+        fillHeight
+        server={{ page, pageSize, totalCount, onPageChange, onPageSizeChange, loading }}
+        renderHeader={() => (
+          <tr className="hover:bg-transparent border-none bg-accent text-accent-foreground">
+            {columns.map((c) => (
+              <th
+                key={c.key}
+                className={cn(
+                  "bg-accent border-b border-border text-center px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider",
+                  c.key === "actions" && "sticky left-0 z-40"
+                )}
+              >
+                {c.label}
+              </th>
+            ))}
+          </tr>
+        )}
+        renderRow={(rec: any) => (
+          <tr className="even:bg-muted/30 hover:bg-accent/30 transition-colors border-b border-border">
+            {columns.map((col) => (
+              <td
+                key={col.key}
+                className={cn(
+                  "border-b border-border px-4 py-2 text-center text-foreground whitespace-nowrap",
+                  // shortcut: sticky cell uses a flat bg-card instead of matching the row's
+                  // even/hover tint, so it won't perfectly blend while horizontally scrolled —
+                  // upgrade if that visual seam becomes noticeable in practice.
+                  col.key === "actions" && "sticky left-0 z-20 bg-card"
+                )}
+              >
+                {col.key === "actions" ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleEditRecord(rec)}
+                    className="h-8 border-red-200 text-red-700 bg-red-50/30 hover:bg-red-600 hover:text-white hover:border-red-600 transition-all font-semibold shadow-xs"
+                  >
+                    Edit
+                  </Button>
+                ) : (
+                  renderIndentCell(rec.data, col.key)
+                )}
+              </td>
+            ))}
+          </tr>
+        )}
       />
 
       {/* === INDENT CREATION MODAL === */}
       <Dialog open={openCreateModal} onOpenChange={setOpenCreateModal}>
-        <DialogContent className="max-w-2xl max-h-[90vh] flex flex-col p-4 sm:p-6">
+        <DialogContent className={cn(
+          "w-[calc(100%-2rem)] max-h-[85vh] sm:max-h-[90vh] flex flex-col p-4 sm:p-6 transition-[max-width]",
+          formData.items.length > 0 ? "sm:max-w-3xl" : "sm:max-w-2xl"
+        )}>
           <DialogHeader className="flex-shrink-0">
             <DialogTitle>Create New Indent</DialogTitle>
           </DialogHeader>
 
-          <div className="flex-1 overflow-y-auto space-y-3 pr-2">
-            <form onSubmit={handleSubmit} className="space-y-3">
+          <div className="flex-1 overflow-y-auto space-y-4 pr-1 sm:pr-2 -mr-1 sm:-mr-2">
+            <form onSubmit={handleSubmit} className="space-y-4">
               <div className="space-y-2">
-                <Label htmlFor="createdBy">Created By</Label>
-                <Select
-                  value={formData.createdBy}
-                  onValueChange={(val) =>
-                    setFormData({ ...formData, createdBy: val })
-                  }
-                >
-                  <SelectTrigger id="createdBy">
-                    <SelectValue placeholder="Select creator" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {createdByOptions.map((option) => (
-                      <SelectItem key={option} value={option}>
-                        {option}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider border-b pb-1">Indent Details</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="createdBy">Created By</Label>
+                    <Select
+                      value={formData.createdBy}
+                      onValueChange={(val) =>
+                        setFormData({ ...formData, createdBy: val })
+                      }
+                    >
+                      <SelectTrigger id="createdBy" className="w-full">
+                        <SelectValue placeholder="Select creator" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {createdByOptions.map((option) => (
+                          <SelectItem key={option} value={option}>
+                            {option}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label htmlFor="warehouseLocation">Warehouse Location</Label>
+                    <Select
+                      value={formData.warehouseLocation}
+                      onValueChange={(val) =>
+                        setFormData({ ...formData, warehouseLocation: val })
+                      }
+                    >
+                      <SelectTrigger id="warehouseLocation" className="w-full">
+                        <SelectValue placeholder="Select warehouse" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {warehouseOptions.map((option) => (
+                          <SelectItem key={option} value={option}>
+                            {option}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label htmlFor="leadTime">Lead Time (Days)</Label>
+                    <Input
+                      id="leadTime"
+                      type="number"
+                      min="1"
+                      placeholder="e.g. 7"
+                      value={formData.leadTime}
+                      onChange={(e) =>
+                        setFormData({ ...formData, leadTime: e.target.value })
+                      }
+                    />
+                  </div>
+                </div>
               </div>
 
-              <div className="space-y-2">
-                <Label htmlFor="warehouseLocation">Warehouse Location</Label>
-                <Select
-                  value={formData.warehouseLocation}
-                  onValueChange={(val) =>
-                    setFormData({ ...formData, warehouseLocation: val })
-                  }
-                >
-                  <SelectTrigger id="warehouseLocation">
-                    <SelectValue placeholder="Select warehouse" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {warehouseOptions.map((option) => (
-                      <SelectItem key={option} value={option}>
-                        {option}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="leadTime">Lead Time (Days)</Label>
-                <Input
-                  id="leadTime"
-                  type="number"
-                  min="1"
-                  placeholder="e.g. 7"
-                  value={formData.leadTime}
-                  onChange={(e) =>
-                    setFormData({ ...formData, leadTime: e.target.value })
-                  }
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label>Attachment (Optional)</Label>
-                <div className="flex flex-col gap-2">
+              <div className="space-y-1.5">
+                <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider border-b pb-1">Attachment (Optional)</h3>
+                <div className="flex flex-col gap-1.5">
                   <input
                     id="indent-attachment"
                     type="file"
@@ -566,21 +673,19 @@ export default function CreateIndentPending({
                   />
                   <label
                     htmlFor="indent-attachment"
-                    className="flex items-center justify-center w-full p-6 border-2 border-dashed border-indigo-200 bg-indigo-50/10 hover:bg-indigo-50/20 hover:border-indigo-400 transition-all rounded-xl cursor-pointer group"
+                    className="flex items-center gap-3 w-full p-3 border-2 border-dashed border-indigo-200 bg-indigo-50/10 hover:bg-indigo-50/20 hover:border-indigo-400 transition-all rounded-xl cursor-pointer group"
                   >
-                    <div className="flex flex-col items-center gap-2">
-                      <div className="p-2.5 bg-indigo-100/60 rounded-full group-hover:bg-indigo-100 text-indigo-600 transition-colors">
-                        <Upload className="w-5 h-5" />
-                      </div>
-                      <div className="text-center">
-                        <p className="text-sm font-semibold text-indigo-900">Click to upload document</p>
-                        <p className="text-xs text-slate-500">PDF, JPG, PNG or DOC (max 10MB)</p>
-                      </div>
+                    <div className="p-2 bg-indigo-100/60 rounded-full group-hover:bg-indigo-100 text-indigo-600 transition-colors shrink-0">
+                      <Upload className="w-4 h-4" />
+                    </div>
+                    <div className="text-left">
+                      <p className="text-sm font-semibold text-indigo-900">Click to upload document</p>
+                      <p className="text-xs text-slate-500">PDF, JPG, PNG or DOC (max 10MB)</p>
                     </div>
                   </label>
 
                   {formData.attachment && (
-                    <div className="flex items-center justify-between p-3 bg-indigo-50/40 border border-indigo-100 rounded-xl animate-in fade-in slide-in-from-top-1">
+                    <div className="flex items-center justify-between p-2.5 bg-indigo-50/40 border border-indigo-100 rounded-xl animate-in fade-in slide-in-from-top-1">
                       <div className="flex items-center gap-3">
                         <div className="p-2 bg-indigo-100 rounded-lg">
                           <FileText className="w-4 h-4 text-indigo-600" />
@@ -609,13 +714,15 @@ export default function CreateIndentPending({
               </div>
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <Label>Items</Label>
+                <div className="flex items-center justify-between border-b pb-1">
+                  <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                    Items {formData.items.length > 0 && `(${formData.items.length})`}
+                  </h3>
                   <Button
                     type="button"
                     onClick={() => setAddItemOpen(true)}
                     size="sm"
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
+                    className="h-7 bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
                   >
                     Add Item
                   </Button>
@@ -632,27 +739,23 @@ export default function CreateIndentPending({
                     {formData.items.map((item, index) => (
                       <div key={index} className="p-3.5 border border-indigo-100 bg-indigo-50/15 rounded-xl shadow-2xs hover:bg-indigo-50/30 transition-all">
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2 text-sm">
-                            <div>
-                              <span className="font-bold text-indigo-950">{item.itemName}</span>
+                          <div className="flex-1 min-w-0 space-y-1 text-sm">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-indigo-950 truncate">{item.itemName}</span>
+                              <span className="font-semibold text-slate-600 shrink-0 whitespace-nowrap">Qty: {item.quantity} {item.uom}</span>
                             </div>
-                            <div>
-                              <Badge variant="secondary" className="text-xs bg-indigo-100 text-indigo-800 border-indigo-200">
+                            <div className="flex items-center justify-between gap-2">
+                              <Badge variant="secondary" className="text-xs bg-indigo-100 text-indigo-800 border-indigo-200 max-w-[70%] truncate">
                                 {item.category}
                               </Badge>
-                            </div>
-                            <div>
-                              <span className="font-semibold text-slate-600">Qty: {item.quantity} {item.uom}</span>
-                            </div>
-                            <div className="col-span-2">
-                              <span className="text-xs font-mono text-slate-500">Item Code: {item.itemCode}</span>
+                              <span className="text-xs font-mono text-slate-500 truncate">Item Code: {item.itemCode}</span>
                             </div>
                           </div>
                           <Button
                             type="button"
                             variant="ghost"
                             size="icon"
-                            className="text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                            className="shrink-0 text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors"
                             onClick={() => {
                               setFormData({
                                 ...formData,
@@ -709,17 +812,17 @@ export default function CreateIndentPending({
 
       {/* === ADD ITEM SUB-MODAL === */}
       <Dialog open={addItemOpen} onOpenChange={setAddItemOpen}>
-        <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col p-4 sm:p-6">
+        <DialogContent className="w-[calc(100%-2rem)] sm:max-w-3xl max-h-[85vh] sm:max-h-[90vh] flex flex-col p-4 sm:p-6">
           <DialogHeader className="flex-shrink-0">
             <DialogTitle>Add Multiple Items</DialogTitle>
             <p className="text-sm text-gray-600">Add one or more items to the indent.</p>
           </DialogHeader>
 
-          <div className="flex-1 overflow-y-auto space-y-3 pr-2">
-            <form onSubmit={handleAddItem} className="space-y-3">
+          <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 sm:pr-2 -mr-1 sm:-mr-2">
+            <form onSubmit={handleAddItem} className="space-y-2.5">
               {itemForm.items.map((item, index) => (
-                <div key={index} className="border rounded-lg p-3 relative">
-                  <div className="flex items-center justify-between mb-3">
+                <div key={index} className="border rounded-lg p-3 relative space-y-2.5">
+                  <div className="flex items-center justify-between">
                     <h3 className="font-medium text-sm">Item {index + 1}</h3>
                     {itemForm.items.length > 1 && (
                       <Button
@@ -734,8 +837,8 @@ export default function CreateIndentPending({
                     )}
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="space-y-1.5">
                       <Label>Category</Label>
                       <Combobox
                         options={categoryOptions}
@@ -746,7 +849,7 @@ export default function CreateIndentPending({
                       />
                     </div>
 
-                    <div className="space-y-2">
+                    <div className="space-y-1.5">
                       <Label>Item Name</Label>
                       <Combobox
                         options={item.category ? getItemsByCategory(item.category).map(i => i.itemName) : []}
@@ -757,26 +860,27 @@ export default function CreateIndentPending({
                         disabled={!item.category}
                       />
                     </div>
+                  </div>
 
-                    <div className="space-y-2">
-                      <Label>Quantity</Label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="space-y-1.5">
+                      <Label>Item Code</Label>
                       <Input
-                        type="number"
-                        min="1"
-                        placeholder="e.g. 5"
-                        value={item.quantity}
-                        onChange={(e) => updateItem(index, "quantity", e.target.value)}
+                        type="text"
+                        placeholder="e.g. IC-001"
+                        value={item.itemCode}
+                        onChange={(e) => updateItem(index, "itemCode", e.target.value)}
                         required
                       />
                     </div>
 
-                    <div className="space-y-2">
+                    <div className="space-y-1.5">
                       <Label>UOM</Label>
                       <Select
                         value={item.uom}
                         onValueChange={(val) => updateItem(index, "uom", val)}
                       >
-                        <SelectTrigger>
+                        <SelectTrigger className="w-full">
                           <SelectValue placeholder="Unit" />
                         </SelectTrigger>
                         <SelectContent>
@@ -789,13 +893,14 @@ export default function CreateIndentPending({
                       </Select>
                     </div>
 
-                    <div className="space-y-2">
-                      <Label>Item Code</Label>
+                    <div className="space-y-1.5">
+                      <Label>Quantity</Label>
                       <Input
-                        type="text"
-                        placeholder="e.g. IC-001"
-                        value={item.itemCode}
-                        onChange={(e) => updateItem(index, "itemCode", e.target.value)}
+                        type="number"
+                        min="1"
+                        placeholder="e.g. 5"
+                        value={item.quantity}
+                        onChange={(e) => updateItem(index, "quantity", e.target.value)}
                         required
                       />
                     </div>
@@ -835,7 +940,7 @@ export default function CreateIndentPending({
 
       {/* === EDIT RECORD MODAL === */}
       <Dialog open={editOpen} onOpenChange={setEditOpen}>
-        <DialogContent className="max-w-lg max-h-[90vh] flex flex-col p-4 sm:p-6">
+        <DialogContent className="w-[calc(100%-2rem)] sm:max-w-lg max-h-[85vh] sm:max-h-[90vh] flex flex-col p-4 sm:p-6">
           <DialogHeader className="flex-shrink-0">
             <DialogTitle>Edit Indent Record</DialogTitle>
             <p className="text-sm text-gray-600">
@@ -843,16 +948,18 @@ export default function CreateIndentPending({
             </p>
           </DialogHeader>
 
-          <div className="flex-1 overflow-y-auto space-y-4 pr-2">
+          <div className="flex-1 overflow-y-auto space-y-5 pr-1 sm:pr-2 -mr-1 sm:-mr-2">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 updateRecordInSheet();
               }}
-              className="space-y-4"
+              className="space-y-5"
             >
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
+              <div className="space-y-3">
+              <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider border-b pb-1">Indent Details</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
                   <Label>Created By</Label>
                   <Select
                     value={editFormData.createdBy}
@@ -873,7 +980,7 @@ export default function CreateIndentPending({
                   </Select>
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   <Label>Warehouse Location</Label>
                   <Select
                     value={editFormData.warehouseLocation}
@@ -881,7 +988,7 @@ export default function CreateIndentPending({
                       setEditFormData({ ...editFormData, warehouseLocation: val })
                     }
                   >
-                    <SelectTrigger>
+                    <SelectTrigger className="w-full">
                       <SelectValue placeholder="Select warehouse" />
                     </SelectTrigger>
                     <SelectContent>
@@ -894,9 +1001,12 @@ export default function CreateIndentPending({
                   </Select>
                 </div>
               </div>
+              </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
+              <div className="space-y-3">
+              <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider border-b pb-1">Item</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
                   <Label>Category</Label>
                   <Combobox
                     options={categoryOptions}
@@ -914,7 +1024,7 @@ export default function CreateIndentPending({
                   />
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   <Label>Item Name</Label>
                   <Combobox
                     options={editFormData.category ? getItemsByCategory(editFormData.category).map(i => i.itemName) : []}
@@ -936,8 +1046,8 @@ export default function CreateIndentPending({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1.5">
                   <Label>Quantity</Label>
                   <Input
                     type="number"
@@ -951,7 +1061,7 @@ export default function CreateIndentPending({
                   />
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   <Label>UOM</Label>
                   <Select
                     value={editFormData.uom}
@@ -959,7 +1069,7 @@ export default function CreateIndentPending({
                       setEditFormData({ ...editFormData, uom: val })
                     }
                   >
-                    <SelectTrigger>
+                    <SelectTrigger className="w-full">
                       <SelectValue placeholder="Select UOM" />
                     </SelectTrigger>
                     <SelectContent>
@@ -972,7 +1082,7 @@ export default function CreateIndentPending({
                   </Select>
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   <Label>Lead Time (Days)</Label>
                   <Input
                     type="number"
@@ -986,7 +1096,7 @@ export default function CreateIndentPending({
                 </div>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <Label>Item Code</Label>
                 <Input
                   type="text"
@@ -996,9 +1106,10 @@ export default function CreateIndentPending({
                   className="bg-slate-50 font-mono"
                 />
               </div>
+              </div>
 
               <div className="space-y-2">
-                <Label>Attachment</Label>
+                <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider border-b pb-1">Attachment</h3>
                 <div className="flex flex-col gap-3">
                   {editFormData.existingAttachmentUrl && !editFormData.attachment && (() => {
                     const isImage = editFormData.existingAttachmentUrl.match(/\.(jpg|jpeg|png|gif|webp)|(drive\.google\.com.*(id=|\/d\/))/i);

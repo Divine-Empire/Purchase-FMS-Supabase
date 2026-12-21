@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
 import {
-  Menu, X, LogOut, LayoutDashboard, ChevronRight, ChevronsLeft, ChevronsRight
+  X, LogOut, LayoutDashboard, ChevronRight, ChevronsLeft, ChevronsRight
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import Link from "next/link";
@@ -12,8 +12,7 @@ import { usePathname } from "next/navigation";
 import { STAGES, MASTER_SUB_STAGES, isStageAccessGranted } from "@/lib/constants";
 import { SIDEBAR_COUNTS_INVALIDATED_EVENT } from "@/lib/sidebar-events";
 
-export default function Sidebar() {
-  const [isOpen, setIsOpen] = useState(false);
+export default function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (v: boolean) => void }) {
   const { pageAccess, role, records, logout } = useAuth();
   const pathname = usePathname();
   // Auto-expanded whenever a Master sub-page is open (e.g. on a hard refresh landing
@@ -149,23 +148,6 @@ export default function Sidebar() {
 
   return (
     <>
-      {/* Mobile top bar */}
-      <div
-        className="lg:hidden fixed top-0 left-0 right-0 z-40 flex items-center justify-between px-4 py-3 bg-sidebar border-b border-sidebar-border shadow-[inset_0_2px_0_0_var(--sidebar-lime)]"
-        style={{ fontFamily: "var(--font-inter)" }}
-      >
-        <h1 className="text-lg font-semibold text-sidebar-foreground">
-          Purchase Workflow
-        </h1>
-        <button
-          onClick={() => setIsOpen(!isOpen)}
-          className="text-sidebar-foreground focus:outline-none"
-          aria-label="Toggle menu"
-        >
-          {isOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
-        </button>
-      </div>
-
       {/* Sidebar */}
       <aside
         onMouseEnter={handleSidebarMouseEnter}
@@ -175,15 +157,27 @@ export default function Sidebar() {
         ${isOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"}
         ${railOnly ? "w-64 lg:w-16" : "w-64"}`}
       >
-        {/* Sidebar header — fixed, never scrolls */}
-        <div className={`hidden lg:flex h-14 shrink-0 items-center gap-2.5 px-4 border-b border-sidebar-border ${railOnly ? "justify-center px-2" : ""}`}>
-          <Image src="/divine-logo.svg" alt="" width={29} height={29} className="shrink-0 h-[29px] w-auto" />
-          {!railOnly && (
-            <div className="min-w-0 leading-tight">
-              <p className="text-lg font-semibold text-sidebar-foreground truncate">Purchase Workflow</p>
-              <p className="text-xs text-muted-foreground truncate">Divine Empire Pvt. Ltd.</p>
-            </div>
-          )}
+        {/* Sidebar header — fixed, never scrolls. Renders on mobile too (inside this
+            slide-in overlay only, never as a second page-level header) with its own
+            close button, matching the Order-to-Payment mobile panel pattern. */}
+        <div className={`flex h-14 shrink-0 items-center gap-2.5 px-4 border-b border-sidebar-border ${railOnly ? "justify-center px-2" : "justify-between lg:justify-start"}`}>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Image src="/divine-logo.svg" alt="" width={29} height={29} className="shrink-0 h-[29px] w-auto" />
+            {!railOnly && (
+              <div className="min-w-0 leading-tight">
+                <p className="text-lg font-semibold text-sidebar-foreground truncate">Purchase-App</p>
+                <p className="text-xs text-muted-foreground truncate">Divine Empire Pvt. Ltd.</p>
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsOpen(false)}
+            className="lg:hidden text-sidebar-foreground shrink-0"
+            aria-label="Close menu"
+          >
+            <X className="w-5 h-5" />
+          </button>
         </div>
 
         {/* Scrollable nav list — only this area scrolls */}

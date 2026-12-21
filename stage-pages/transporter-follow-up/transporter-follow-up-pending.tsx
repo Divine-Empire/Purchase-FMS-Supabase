@@ -3,14 +3,8 @@
 import React from "react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
-import {
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { parseSheetDate, cn, formatDateTimeDash } from "@/lib/utils";
+import PaginatedTable from "@/components/paginated-table";
+import { cn, formatDateTimeDash } from "@/lib/utils";
 
 const formatDateDash = (date: any) => formatDateTimeDash(date);
 
@@ -18,10 +12,16 @@ interface TransporterFollowUpPendingProps {
   pending: any[];
   selectedRows: Set<string>;
   toggleAll: () => void;
-  toggleRow: (id: string) => void;
+  toggleRow: (record: any) => void;
   handleOpenForm: (record: any) => void;
-  pendingColumns: { key: string; label: string }[];
+  columns: readonly { readonly key: string; readonly label: string }[];
   safeValue: (val: any) => string;
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (pageSize: number) => void;
+  loading?: boolean;
 }
 
 export default function TransporterFollowUpPending({
@@ -30,96 +30,117 @@ export default function TransporterFollowUpPending({
   toggleAll,
   toggleRow,
   handleOpenForm,
-  pendingColumns,
+  columns,
   safeValue,
+  page,
+  pageSize,
+  totalCount,
+  onPageChange,
+  onPageSizeChange,
+  loading,
 }: TransporterFollowUpPendingProps) {
+  const allPageSelected = pending.length > 0 && pending.every((r) => selectedRows.has(r.id));
+  const somePageSelected = !allPageSelected && pending.some((r) => selectedRows.has(r.id));
+
   return (
-    <div className="border rounded-lg flex-1 overflow-auto shadow-sm relative h-full">
-      <table className="w-full caption-bottom text-sm border-separate border-spacing-0 min-w-max">
-        <TableHeader className="sticky top-0 z-30 bg-slate-900 shadow-sm border-none [&_th]:h-12">
-          <TableRow className="bg-slate-900 hover:bg-slate-900 border-none">
-            <TableHead className="w-[50px] sticky top-0 left-0 z-40 bg-slate-900 border-none pl-4 py-3 text-white">
-              <Checkbox
-                checked={selectedRows.size === pending.length && pending.length > 0}
-                onCheckedChange={toggleAll}
-                className="border-slate-300 data-[state=checked]:bg-white data-[state=checked]:text-slate-900"
-              />
-            </TableHead>
-            <TableHead className="w-[120px] sticky top-0 left-[50px] z-40 bg-slate-900 border-none px-4 py-3 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)] text-center font-semibold text-white uppercase">
-              Actions
-            </TableHead>
-            {pendingColumns.map(c => (
-              <TableHead key={c.key} className="sticky top-0 z-20 bg-slate-900 border-none px-4 py-3 text-center font-semibold text-white uppercase whitespace-nowrap">
-                {c.label}
-              </TableHead>
-            ))}
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {pending.map(rec => {
-            const isSelected = selectedRows.has(rec.id);
-            return (
-              <TableRow 
-                key={rec.id}
-                className={cn(
-                  "hover:bg-indigo-50/15 transition-colors border-b border-slate-100",
-                  isSelected ? "bg-indigo-50/30" : "even:bg-slate-50/30"
-                )}
+    <PaginatedTable
+      items={pending}
+      getRowKey={(rec: any) => rec.id}
+      recordLabel="records"
+      pageSizeOptions={[25, 50, 100]}
+      fillHeight
+      server={{ page, pageSize, totalCount, onPageChange, onPageSizeChange, loading }}
+      renderHeader={() => (
+        <tr className="hover:bg-transparent border-none bg-accent text-accent-foreground">
+          <th className="w-[46px] sticky left-0 z-40 bg-accent border-b border-border px-3 py-3 text-center">
+            <Checkbox
+              checked={allPageSelected ? true : somePageSelected ? "indeterminate" : false}
+              onCheckedChange={toggleAll}
+              aria-label="Select all records on this page"
+            />
+          </th>
+          <th className="w-[110px] sticky left-[46px] z-40 bg-accent border-b border-border px-3 py-3 text-center font-bold uppercase text-[11px] tracking-wider shadow-[2px_0_5px_-2px_rgba(0,0,0,0.08)]">
+            Actions
+          </th>
+          {columns.map((c) => (
+            <th
+              key={c.key}
+              className="bg-accent border-b border-border px-4 py-3 text-center font-bold uppercase text-[11px] tracking-wider whitespace-nowrap"
+            >
+              {c.label}
+            </th>
+          ))}
+        </tr>
+      )}
+      renderRow={(rec: any) => {
+        const isSelected = selectedRows.has(rec.id);
+        return (
+          <tr
+            className={cn(
+              "even:bg-muted/30 hover:bg-accent/30 transition-colors border-b border-border",
+              isSelected && "bg-indigo-50/40"
+            )}
+          >
+            <td
+              className={cn(
+                "sticky left-0 z-20 border-b border-border px-3 py-2 text-center",
+                isSelected ? "bg-indigo-50/60" : "bg-card"
+              )}
+            >
+              <Checkbox checked={isSelected} onCheckedChange={() => toggleRow(rec)} />
+            </td>
+            <td
+              className={cn(
+                "sticky left-[46px] z-20 border-b border-border px-3 py-2 text-center shadow-[2px_0_5px_-2px_rgba(0,0,0,0.08)]",
+                isSelected ? "bg-indigo-50/60" : "bg-card"
+              )}
+            >
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handleOpenForm(rec)}
+                className="h-7 text-xs font-semibold px-2.5 border-indigo-200 text-indigo-700 bg-card hover:bg-indigo-50"
               >
-                <TableCell className={cn("sticky left-0 z-10 border-b border-r px-4 py-2 transition-colors", isSelected ? "bg-indigo-50/40" : "bg-white")}>
-                  <Checkbox
-                    checked={isSelected}
-                    onCheckedChange={() => toggleRow(rec.id)}
-                  />
-                </TableCell>
-                <TableCell className={cn("sticky left-[50px] z-10 border-b border-r px-4 py-2 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)] text-center transition-colors", isSelected ? "bg-indigo-50/40" : "bg-white")}>
-                  <Button 
-                    size="sm" 
-                    onClick={() => handleOpenForm(rec)} 
-                    className="h-8 text-xs font-bold px-3 border-indigo-200 text-indigo-700 bg-white hover:bg-indigo-50/50 hover:text-indigo-800 transition-colors shadow-xs border"
-                  >
-                    Follow-Up
-                  </Button>
-                </TableCell>
-              {pendingColumns.map((c) => {
-                const val = rec.data[c.key];
-
-                if (c.key === "lrCopy") {
-                  return (
-                    <TableCell key={c.key} className="text-center border-b px-4 py-2">
-                      {val && val.trim() !== "" ? (
-                        <a
-                          href={val}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-blue-600 underline"
-                        >
-                          View
-                        </a>
-                      ) : "-"}
-                    </TableCell>
-                  );
-                }
-
-                if (["plannedDate", "expectedDeliveryDate", "lastFollowUpDate", "nextFollowUpDate"].includes(c.key)) {
-                  return (
-                    <TableCell key={c.key} className="text-center border-b px-4 py-2 text-slate-700">
-                      {formatDateDash(val)}
-                    </TableCell>
-                  );
-                }
-
+                Follow-Up
+              </Button>
+            </td>
+            {columns.map((c) => {
+              const val = rec.data[c.key];
+              if (c.key === "lrCopy") {
                 return (
-                  <TableCell key={c.key} className="text-center border-b px-4 py-2 text-slate-700">
-                    {safeValue(val)}
-                  </TableCell>
+                  <td key={c.key} className="text-center border-b border-border px-4 py-2 whitespace-nowrap">
+                    {val && String(val).trim() !== "" ? (
+                      <a href={val} target="_blank" rel="noreferrer" className="text-primary hover:underline font-medium">
+                        View
+                      </a>
+                    ) : (
+                      "-"
+                    )}
+                  </td>
                 );
-              })}
-            </TableRow>
-          );
-        })}
-        </TableBody>
-      </table>
-    </div>
+              }
+              if (["plannedDate", "expectedDeliveryDate", "lastFollowUpDate", "nextFollowUpDate"].includes(c.key)) {
+                return (
+                  <td key={c.key} className="text-center border-b border-border px-4 py-2 text-foreground whitespace-nowrap">
+                    {formatDateDash(val)}
+                  </td>
+                );
+              }
+              return (
+                <td
+                  key={c.key}
+                  className={cn(
+                    "text-center border-b border-border px-4 py-2 text-foreground whitespace-nowrap",
+                    (c.key === "indentNumber" || c.key === "poNumber" || c.key === "liftNo") && "font-mono"
+                  )}
+                >
+                  {safeValue(val)}
+                </td>
+              );
+            })}
+          </tr>
+        );
+      }}
+    />
   );
 }

@@ -28,28 +28,48 @@ import {
     TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { FileText, Upload, X, Loader2, Search, Package, Pencil } from "lucide-react";
+import { FileText, Upload, X, Loader2, Search, Pencil, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { ClipboardList, History as HistoryIcon } from "lucide-react";
-import { parseSheetDate, getFmsTimestamp, cn, sortByIndentNumber, canViewPurchaserRecord } from "@/lib/utils";
+import { parseSheetDate, cn } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import { GodownField } from "@/components/godown-field";
 import BackgroundSyncBanner from "@/components/background-sync-banner";
 import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
+import { useDebounce } from "@/hooks/use-debounce";
+import { useColumnVisibility } from "@/hooks/use-column-visibility";
+import { ColumnSelector } from "@/components/column-selector";
 import MaterialReceivedPending from "./material-received-pending";
 import MaterialReceivedHistory from "./material-received-history";
 
-const formatDateDash = (date: any) => {
-    if (!date || date === "-" || date === "—") return "-";
-    const d = date instanceof Date ? date : parseSheetDate(date);
-    if (!d || isNaN(d.getTime())) return typeof date === "string" ? date : "-";
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    return `${dd}-${mm}-${yyyy}`;
-};
+// Module-scope cache + in-flight dedupe for the lean godown list (~100 B).
+let cachedGodownOptions: string[] | null = null;
+let godownsInFlight: Promise<string[]> | null = null;
+
+async function loadGodownOptions(): Promise<string[]> {
+    if (cachedGodownOptions) return cachedGodownOptions;
+    if (!godownsInFlight) {
+        godownsInFlight = fetch("/api/dropdowns?section=material-received-options")
+            .then((res) => res.json())
+            .then((json) => {
+                if (!json?.success || !json.data) {
+                    godownsInFlight = null;
+                    return [];
+                }
+                const list: string[] = json.data.godownOptions || [];
+                cachedGodownOptions = list;
+                return list;
+            })
+            .catch((err) => {
+                console.error("Failed to load godown options:", err);
+                godownsInFlight = null;
+                return [];
+            });
+    }
+    return godownsInFlight;
+}
 
 const GST_RATES: Record<string, number> = {
     "0%": 0.0,
@@ -57,23 +77,6 @@ const GST_RATES: Record<string, number> = {
     "12%": 0.12,
     "18%": 0.18,
     "28%": 0.28,
-};
-
-const toBase64 = (file: File): Promise<string> =>
-    new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.readAsDataURL(file);
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = (error) => reject(error);
-    });
-
-const convertToDownloadUrl = (url: string) => {
-    if (!url || !url.includes("drive.google.com")) return url;
-    const match = url.match(/[?&]id=([a-zA-Z0-9_-]+)/) || url.match(/\/d\/([a-zA-Z0-9_-]+)/);
-    if (match && match[1]) {
-        return `https://drive.google.com/uc?export=download&id=${match[1]}`;
-    }
-    return url;
 };
 
 // Camera photos routinely come in at 3-10MB, and the bulk form can fire off
@@ -227,46 +230,61 @@ export default function MaterialReceived() {
         invoiceNumber: "", receivedQty: "", qcRequirement: "", billAttachment: null as File | string | null,
     });
 
-    // Admin-only: bulk edit multiple History records at once (e.g. records sharing the
-    // same invoice) — only Invoice Number / Bill Attachment are edited in bulk, since those
-    // are the fields that are genuinely shared across a batch; per-lift fields like
-    // Received Qty / QC Required stay single-record-only via handleOpenEditHistory.
+    // Admin-only: bulk edit multiple History records at once — map keeps selected rows across pages.
     const [selectedHistoryIds, setSelectedHistoryIds] = useState<string[]>([]);
+    const [selectedHistoryMap, setSelectedHistoryMap] = useState<Map<string, any>>(new Map());
     const [openBulkEditModal, setOpenBulkEditModal] = useState(false);
     const [isSavingBulkEdit, setIsSavingBulkEdit] = useState(false);
     const [bulkEditFormData, setBulkEditFormData] = useState({
         invoiceNumber: "", billAttachment: null as File | null,
     });
-    const [selectedPendingColumns, setSelectedPendingColumns] = useState<string[]>(
-        PENDING_COLUMNS.map((c) => c.key)
+
+    const pendingColumnPanel = useColumnVisibility("pfms_material_received_cols_pending", PENDING_COLUMNS);
+    const historyColumnPanel = useColumnVisibility("pfms_material_received_cols_history", HISTORY_COLUMNS);
+    const columnPanel = activeTab === "pending" ? pendingColumnPanel : historyColumnPanel;
+    const visiblePendingColumnsList = useMemo(
+        () => PENDING_COLUMNS.filter((c) => pendingColumnPanel.visible[c.key] !== false),
+        [pendingColumnPanel.visible]
     );
-    const [selectedHistoryColumns, setSelectedHistoryColumns] = useState<string[]>(
-        HISTORY_COLUMNS.map((c) => c.key)
+    const visibleHistoryColumnsList = useMemo(
+        () => HISTORY_COLUMNS.filter((c) => historyColumnPanel.visible[c.key] !== false),
+        [historyColumnPanel.visible]
     );
 
-    const [sheetRecords, setSheetRecords] = useState<any[]>([]);
+    const [pendingRows, setPendingRows] = useState<any[]>([]);
+    const [historyRows, setHistoryRows] = useState<any[]>([]);
+    const [pendingCount, setPendingCount] = useState(0);
+    const [historyCount, setHistoryCount] = useState(0);
+    const [pendingPage, setPendingPage] = useState(1);
+    const [historyPage, setHistoryPage] = useState(1);
+    const [pendingPageSize, setPendingPageSize] = useState(25);
+    const [historyPageSize, setHistoryPageSize] = useState(25);
+    const [refreshNonce, setRefreshNonce] = useState(0);
+
     const [isLoading, setIsLoading] = useState(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
-    const [itemCodeMap, setItemCodeMap] = useState<Record<string, string>>({});
     const [searchTerm, setSearchTerm] = useState("");
+    const debouncedSearch = useDebounce(searchTerm, 400);
     const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
     const warehouseOptions = useWarehouseOptions();
     const [locationFilter, setLocationFilter] = useState("All");
+    const [filterDialogOpen, setFilterDialogOpen] = useState(false);
+    const activeFilterCount = (indentFilter !== "no_filter" ? 1 : 0) + (locationFilter !== "All" ? 1 : 0);
     const [godownOptions, setGodownOptions] = useState<string[]>([]);
 
     useEffect(() => {
-        fetch("/api/dropdowns")
-            .then((res) => res.json())
-            .then((json) => {
-                if (json.success && json.data) {
-                    setGodownOptions(json.data.godownOptions || []);
-                }
-            })
-            .catch((err) => console.error("Failed to load godown options:", err));
+        let cancelled = false;
+        loadGodownOptions().then((opts) => {
+            if (!cancelled) setGodownOptions(opts);
+        });
+        return () => {
+            cancelled = true;
+        };
     }, []);
 
-    // Bulk State
+    // Bulk State — map keeps selected rows across page changes.
     const [selectedRecordIds, setSelectedRecordIds] = useState<string[]>([]);
+    const [selectedRecordsMap, setSelectedRecordsMap] = useState<Map<string, any>>(new Map());
     const [isBulkMode, setIsBulkMode] = useState(false);
     const [bulkItems, setBulkItems] = useState<{
         recordId: string;
@@ -313,26 +331,51 @@ export default function MaterialReceived() {
         return { totalPkg, perItemPkgTotal, perItemPkgBase };
     }, []);
 
-    const fetchData = useCallback(async () => {
-        setIsLoading(true);
-        try {
-            const res = await fetch("/api/material-received");
-            const json = await res.json();
-            if (json.success && Array.isArray(json.data)) {
-                setSheetRecords(json.data);
-            } else {
-                toast.error(json.error || "Failed to load records");
-            }
-        } catch (e) {
-            console.error("Fetch error:", e);
-            toast.error("Failed to fetch data from database");
-        }
-        setIsLoading(false);
-    }, []);
+    useEffect(() => {
+        setPendingPage(1);
+        setHistoryPage(1);
+    }, [debouncedSearch, locationFilter, indentFilter]);
 
     useEffect(() => {
-        fetchData();
-    }, [fetchData]);
+        const page = activeTab === "pending" ? pendingPage : historyPage;
+        const pageSize = activeTab === "pending" ? pendingPageSize : historyPageSize;
+        const controller = new AbortController();
+        setIsLoading(true);
+        const qs = new URLSearchParams({
+            tab: activeTab,
+            page: String(page),
+            pageSize: String(pageSize),
+            search: debouncedSearch,
+            location: locationFilter,
+            indentFilter,
+            role: role || "",
+            records: recordsAccess || "",
+        });
+        fetch(`/api/material-received?${qs}`, { signal: controller.signal })
+            .then((res) => res.json())
+            .then((json) => {
+                if (!json.success) {
+                    toast.error(json.error || "Failed to load records");
+                    return;
+                }
+                if (activeTab === "pending") setPendingRows(json.data || []);
+                else setHistoryRows(json.data || []);
+                setPendingCount(json.pendingCount || 0);
+                setHistoryCount(json.historyCount || 0);
+            })
+            .catch((e) => {
+                if (e.name !== "AbortError") {
+                    console.error("Fetch error:", e);
+                    toast.error("Failed to fetch data from database");
+                }
+            })
+            .finally(() => setIsLoading(false));
+        return () => controller.abort();
+    }, [activeTab, pendingPage, historyPage, pendingPageSize, historyPageSize, debouncedSearch, locationFilter, indentFilter, role, recordsAccess, refreshNonce]);
+
+    const fetchData = useCallback(async () => {
+        setRefreshNonce((n) => n + 1);
+    }, []);
 
     // ---- Admin: edit a completed History record ----
     const handleOpenEditHistory = (record: any) => {
@@ -386,9 +429,9 @@ export default function MaterialReceived() {
     // ---- Admin: bulk-edit multiple completed History records at once ----
     const handleOpenBulkEditHistory = () => {
         if (selectedHistoryIds.length < 2) return;
-        const first = recordMap.get(selectedHistoryIds[0]);
+        const first = selectedHistoryMap.get(selectedHistoryIds[0]);
         const sameInvoice = selectedHistoryIds.every(
-            (id) => recordMap.get(id)?.data?.invoiceNumber === first?.data?.invoiceNumber
+            (id) => selectedHistoryMap.get(id)?.data?.invoiceNumber === first?.data?.invoiceNumber
         );
         setBulkEditFormData({
             invoiceNumber: sameInvoice ? (first?.data?.invoiceNumber || "") : "",
@@ -411,7 +454,7 @@ export default function MaterialReceived() {
 
             const results = await Promise.all(
                 selectedHistoryIds.map(async (id) => {
-                    const rec = recordMap.get(id);
+                    const rec = selectedHistoryMap.get(id);
                     if (!rec) return { success: false, error: "Record not found locally" };
                     const res = await fetch("/api/material-received", {
                         method: "POST",
@@ -437,6 +480,7 @@ export default function MaterialReceived() {
             invalidateSidebarCounts();
             setOpenBulkEditModal(false);
             setSelectedHistoryIds([]);
+            setSelectedHistoryMap(new Map());
             await fetchData();
         } catch (err: any) {
             toast.error(err.message || "Failed to save bulk changes");
@@ -473,24 +517,85 @@ export default function MaterialReceived() {
         godownLocation: "",
     });
 
-    const recordMap = useMemo(
-        () => new Map(sheetRecords.map((r) => [r.id, r])),
-        [sheetRecords]
-    );
+    const togglePendingRecord = useCallback((record: any) => {
+        setSelectedRecordIds((prev) =>
+            prev.includes(record.id) ? prev.filter((id) => id !== record.id) : [...prev, record.id]
+        );
+        setSelectedRecordsMap((prev) => {
+            const next = new Map(prev);
+            if (next.has(record.id)) next.delete(record.id);
+            else next.set(record.id, record);
+            return next;
+        });
+    }, []);
+
+    const toggleAllPendingPage = useCallback(() => {
+        const allSelected = pendingRows.length > 0 && pendingRows.every((r) => selectedRecordIds.includes(r.id));
+        if (allSelected) {
+            const drop = new Set(pendingRows.map((r) => r.id));
+            setSelectedRecordIds((prev) => prev.filter((id) => !drop.has(id)));
+            setSelectedRecordsMap((prev) => {
+                const next = new Map(prev);
+                drop.forEach((id) => next.delete(id));
+                return next;
+            });
+        } else {
+            const addIds = pendingRows.map((r) => r.id);
+            setSelectedRecordIds((prev) => Array.from(new Set([...prev, ...addIds])));
+            setSelectedRecordsMap((prev) => {
+                const next = new Map(prev);
+                pendingRows.forEach((r) => next.set(r.id, r));
+                return next;
+            });
+        }
+    }, [pendingRows, selectedRecordIds]);
+
+    const toggleHistoryRecord = useCallback((record: any) => {
+        setSelectedHistoryIds((prev) =>
+            prev.includes(record.id) ? prev.filter((id) => id !== record.id) : [...prev, record.id]
+        );
+        setSelectedHistoryMap((prev) => {
+            const next = new Map(prev);
+            if (next.has(record.id)) next.delete(record.id);
+            else next.set(record.id, record);
+            return next;
+        });
+    }, []);
+
+    const toggleAllHistoryPage = useCallback(() => {
+        const allSelected = historyRows.length > 0 && historyRows.every((r) => selectedHistoryIds.includes(r.id));
+        if (allSelected) {
+            const drop = new Set(historyRows.map((r) => r.id));
+            setSelectedHistoryIds((prev) => prev.filter((id) => !drop.has(id)));
+            setSelectedHistoryMap((prev) => {
+                const next = new Map(prev);
+                drop.forEach((id) => next.delete(id));
+                return next;
+            });
+        } else {
+            const addIds = historyRows.map((r) => r.id);
+            setSelectedHistoryIds((prev) => Array.from(new Set([...prev, ...addIds])));
+            setSelectedHistoryMap((prev) => {
+                const next = new Map(prev);
+                historyRows.forEach((r) => next.set(r.id, r));
+                return next;
+            });
+        }
+    }, [historyRows, selectedHistoryIds]);
 
     const checkVendorPOMatch = useCallback((ids: string[]) => {
         if (ids.length === 0) return { match: false, vendor: "", po: "" };
-        const first = recordMap.get(ids[0]);
+        const first = selectedRecordsMap.get(ids[0]);
         if (!first) return { match: false, vendor: "", po: "" };
         const v = first.data.vendorName;
         const p = first.data.poNumber;
         for (let i = 1; i < ids.length; i++) {
-            const rec = recordMap.get(ids[i]);
+            const rec = selectedRecordsMap.get(ids[i]);
             if (!rec || rec.data.vendorName !== v || rec.data.poNumber !== p)
                 return { match: false, vendor: "", po: "" };
         }
         return { match: true, vendor: v, po: p };
-    }, [recordMap]);
+    }, [selectedRecordsMap]);
 
     const handleBulkOpen = useCallback(() => {
         if (selectedRecordIds.length === 0) return;
@@ -502,7 +607,6 @@ export default function MaterialReceived() {
             return;
         }
         setIsBulkMode(true);
-        const firstRec = recordMap.get(selectedRecordIds[0]);
         setCommonData({
             invoiceNumber: "",
             invoiceDate: "",
@@ -518,7 +622,7 @@ export default function MaterialReceived() {
             godownLocation: defaultGodown || "",
         });
         const items = selectedRecordIds.map(id => {
-            const rec = recordMap.get(id);
+            const rec = selectedRecordsMap.get(id);
             return {
                 recordId: id,
                 indentNumber: rec?.data?.indentNumber || "",
@@ -541,7 +645,7 @@ export default function MaterialReceived() {
         });
         setBulkItems(items);
         setOpen(true);
-    }, [selectedRecordIds, checkVendorPOMatch, recordMap, defaultGodown]);
+    }, [selectedRecordIds, checkVendorPOMatch, selectedRecordsMap, defaultGodown]);
 
     const handleBulkSubmit = useCallback(async (e: React.FormEvent) => {
         e.preventDefault();
@@ -629,6 +733,7 @@ export default function MaterialReceived() {
             toast.success("Bulk Receipt recorded successfully!");
             setOpen(false);
             setSelectedRecordIds([]);
+            setSelectedRecordsMap(new Map());
             setIsBulkMode(false);
             fetchData();
         } catch (error: any) {
@@ -639,15 +744,15 @@ export default function MaterialReceived() {
         }
     }, [commonData, bulkItems, getPkgTotals, fetchData, username]);
 
-    const openModal = useCallback((recordId: string) => {
-        const rec = recordMap.get(recordId);
+    const openModal = useCallback((rec: any) => {
         if (!rec) {
             toast.error("Record not found locally. Please refresh.");
             return;
         }
         setSelectedRecordIds([]);
+        setSelectedRecordsMap(new Map([[rec.id, rec]]));
         setIsBulkMode(false);
-        setSelectedRecordId(recordId);
+        setSelectedRecordId(rec.id);
         setForm({
             itemName: rec.data.itemName || "",
             liftNumber: rec.data.liftNo || "",
@@ -676,12 +781,12 @@ export default function MaterialReceived() {
             godownLocation: defaultGodown || "",
         });
         setOpen(true);
-    }, [recordMap, defaultGodown]);
+    }, [defaultGodown]);
 
     const handleSubmit = useCallback(async (e: React.FormEvent) => {
         e.preventDefault();
         if (!selectedRecordId) return;
-        const rec = recordMap.get(selectedRecordId);
+        const rec = selectedRecordsMap.get(selectedRecordId);
         if (!rec) return;
         if (!form.billAttachment) {
             toast.error("Please attach the bill before submitting.", {
@@ -764,7 +869,7 @@ export default function MaterialReceived() {
         } finally {
             setIsSubmitting(false);
         }
-    }, [selectedRecordId, recordMap, form, fetchData, username]);
+    }, [selectedRecordId, selectedRecordsMap, form, fetchData, username]);
 
     const removeFile = useCallback((key: "billAttachment" | "receivedItemImage") => {
         setForm((f) => ({ ...f, [key]: null }));
@@ -794,52 +899,6 @@ export default function MaterialReceived() {
             form.damagedQty,
             form.damageReason
         ]);
-
-    // Purchaser-based record access: only show records this user is allowed to see.
-    const visibleRecords = useMemo(
-        () => sheetRecords.filter((r) => canViewPurchaserRecord(r.data?.purchaser, recordsAccess, role)),
-        [sheetRecords, recordsAccess, role]
-    );
-
-    const pending = useMemo(() => {
-        const lower = searchTerm.toLowerCase();
-        const records = visibleRecords.filter((r) => {
-            if (!r?.data || r.status !== "pending") return false;
-
-            if (locationFilter !== "All" && r.data.warehouse !== locationFilter) return false;
-
-            if (!lower) return true;
-            return (
-                String(r.data.indentNumber || "").toLowerCase().includes(lower) ||
-                String(r.data.itemName || "").toLowerCase().includes(lower) ||
-                String(r.data.vendorName || "").toLowerCase().includes(lower) ||
-                String(r.data.poNumber || "").toLowerCase().includes(lower) ||
-                String(r.data.invoiceNumber || "").toLowerCase().includes(lower)
-            );
-        });
-
-        return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-    }, [visibleRecords, searchTerm, locationFilter, indentFilter]);
-
-    const completed = useMemo(() => {
-        const lower = searchTerm.toLowerCase();
-        const records = visibleRecords.filter((r) => {
-            if (!r?.data || r.status !== "completed") return false;
-
-            if (locationFilter !== "All" && r.data.warehouse !== locationFilter) return false;
-
-            if (!lower) return true;
-            return (
-                String(r.data.indentNumber || "").toLowerCase().includes(lower) ||
-                String(r.data.itemName || "").toLowerCase().includes(lower) ||
-                String(r.data.vendorName || "").toLowerCase().includes(lower) ||
-                String(r.data.poNumber || "").toLowerCase().includes(lower) ||
-                String(r.data.invoiceNumber || "").toLowerCase().includes(lower)
-            );
-        });
-
-        return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-    }, [visibleRecords, searchTerm, locationFilter, indentFilter]);
 
     const qcField = (
         <div className="space-y-1.5">
@@ -962,247 +1021,217 @@ export default function MaterialReceived() {
     );
 
     return (
-        <div className="p-4 md:p-6 min-h-screen bg-slate-50/30">
+        <div className="h-full flex flex-col p-2 sm:p-4 gap-2 bg-background overflow-hidden">
             <Tabs
                 value={activeTab}
                 onValueChange={(v) => {
                     setActiveTab(v as any);
                     setSelectedHistoryIds([]);
+                    setSelectedHistoryMap(new Map());
                 }}
-                className="w-full"
+                className="w-full flex-1 flex flex-col min-h-0 gap-2"
             >
-                <div className="md:sticky md:top-0 z-50 bg-slate-50 -mx-4 md:-mx-6 px-4 md:px-6 pt-2 pb-4 mb-4 border-b shadow-sm">
-                    <div className="p-4 md:p-6 bg-gradient-to-r from-indigo-50/50 via-blue-50/20 to-white border border-indigo-100/60 rounded-xl shadow-xs mb-4 md:mb-6">
-                        <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-4">
-                                <div className="p-3 bg-gradient-to-br from-indigo-500 to-indigo-700 rounded-lg shadow-indigo-100 shadow-xl text-white">
-                                    <Package className="w-6 h-6" />
-                                </div>
-                                <div>
-                                    <h2 className="text-2xl font-extrabold text-indigo-950 tracking-tight">Stage 7: Material Receipt</h2>
-                                </div>
-                            </div>
-
-                            <div className="flex items-center gap-4">
-                                {activeTab === "pending" && selectedRecordIds.length > 1 && (
-                                    <Button
-                                        onClick={handleBulkOpen}
-                                        className="bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 shadow-md text-white font-bold"
-                                    >
-                                        Bulk Record ({selectedRecordIds.length})
-                                    </Button>
-                                )}
-
-                                {activeTab === "history" && isAdmin && selectedHistoryIds.length > 1 && (
-                                    <Button
-                                        onClick={handleOpenBulkEditHistory}
-                                        className="bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 shadow-md text-white font-bold"
-                                    >
-                                        <Pencil className="w-4 h-4 mr-1.5" /> Bulk Edit ({selectedHistoryIds.length})
-                                    </Button>
-                                )}
-
-                                <Label className="text-sm font-semibold text-indigo-900 whitespace-nowrap hidden md:inline-block">Show Columns:</Label>
-                                <Select value="" onValueChange={() => { }}>
-                                    <SelectTrigger className="w-40 border-indigo-150 text-indigo-700 bg-white hover:bg-indigo-50/50 hover:text-indigo-800 shadow-xs">
-                                        <SelectValue
-                                            placeholder={
-                                                activeTab === "pending"
-                                                    ? `${selectedPendingColumns.length} selected`
-                                                    : `${selectedHistoryColumns.length} selected`
-                                            }
-                                        />
-                                    </SelectTrigger>
-                                    <SelectContent className="w-40 bg-white">
-                                        <div className="p-2">
-                                            <div className="flex items-center space-x-2 mb-2 pb-2 border-b">
-                                                <Checkbox
-                                                    checked={
-                                                        activeTab === "pending"
-                                                            ? selectedPendingColumns.length === PENDING_COLUMNS.length
-                                                            : selectedHistoryColumns.length === HISTORY_COLUMNS.length
-                                                    }
-                                                    onCheckedChange={(c) => {
-                                                        if (activeTab === "pending") {
-                                                            setSelectedPendingColumns(
-                                                                c ? PENDING_COLUMNS.map((col) => col.key) : []
-                                                            );
-                                                        } else {
-                                                            setSelectedHistoryColumns(
-                                                                c ? HISTORY_COLUMNS.map((col) => col.key) : []
-                                                            );
-                                                        }
-                                                    }}
-                                                />
-                                                <Label className="text-sm font-medium">All Columns</Label>
-                                            </div>
-                                            {(activeTab === "pending"
-                                                ? PENDING_COLUMNS
-                                                : HISTORY_COLUMNS
-                                            ).map((col) => (
-                                                <div
-                                                    key={col.key}
-                                                    className="flex items-center space-x-2 py-1"
-                                                >
-                                                    <Checkbox
-                                                        checked={
-                                                            activeTab === "pending"
-                                                                ? selectedPendingColumns.includes(col.key)
-                                                                : selectedHistoryColumns.includes(col.key)
-                                                        }
-                                                        onCheckedChange={(checked) => {
-                                                            if (activeTab === "pending") {
-                                                                setSelectedPendingColumns((prev) =>
-                                                                    checked
-                                                                        ? [...prev, col.key]
-                                                                        : prev.filter((c) => c !== col.key)
-                                                                );
-                                                            } else {
-                                                                setSelectedHistoryColumns((prev) =>
-                                                                    checked
-                                                                        ? [...prev, col.key]
-                                                                        : prev.filter((c) => c !== col.key)
-                                                                );
-                                                            }
-                                                        }}
-                                                    />
-                                                    <Label className="text-sm">{col.label}</Label>
-                                                </div>
-                                            ))}
-                                        </div>
-                                    </SelectContent>
-                                </Select>
-                            </div>
-                        </div>
-
-                        <div className="mt-4 flex flex-wrap items-center gap-4">
-                            <div className="relative flex-1 max-w-sm">
-                                <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-indigo-500" />
-                                <Input
-                                    placeholder="Search by Indent, Item, Vendor, PO, Invoice..."
-                                    value={searchTerm}
-                                    onChange={(e) => setSearchTerm(e.target.value)}
-                                    className="pl-9 bg-white border-indigo-100 focus-visible:ring-indigo-500"
-                                />
-                            </div>
-
-                            <Select value={locationFilter} onValueChange={setLocationFilter}>
-                                <SelectTrigger className="w-[150px] bg-white border-indigo-100 focus:ring-indigo-500">
-                                    <SelectValue placeholder="Location" />
-                                </SelectTrigger>
-                                <SelectContent className="bg-white">
-                                    <SelectItem value="All">All Locations</SelectItem>
-                                    {warehouseOptions.map((loc) => (
-                                        <SelectItem key={loc} value={loc}>{loc}</SelectItem>
-                                    ))}
-                                </SelectContent>
-                            </Select>
-                        </div>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-                        <TabsList className="bg-indigo-50/50 p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-indigo-100/50 w-[420px] shadow-2xs">
-                            <TabsTrigger 
+                <div className="shrink-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <TabsList className="bg-muted p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-border w-full sm:w-auto shadow-2xs">
+                            <TabsTrigger
                                 value="pending"
-                                className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700 font-medium"
+                                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
                             >
-                                <ClipboardList className="w-5 h-5 opacity-80" />
-                                <div className="flex flex-col items-start leading-none gap-1 text-left">
-                                    <span className="font-bold">Pending</span>
-                                    <span className="text-[10px] opacity-70">Awaiting processing</span>
-                                </div>
+                                <ClipboardList className="w-5 h-5 opacity-80 shrink-0" />
+                                <span className="font-bold">Pending</span>
                                 <Badge variant="secondary" className={cn(
                                     "px-2.5 py-0.5 font-extrabold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                                    activeTab === "pending"
-                                        ? "bg-white text-red-600 shadow-xs"
-                                        : "bg-red-100 text-red-700"
+                                    activeTab === "pending" ? "bg-white text-red-600 shadow-xs" : "bg-red-100 text-red-700"
                                 )}>
-                                    {pending.length}
+                                    {pendingCount}
                                 </Badge>
                             </TabsTrigger>
-                            <TabsTrigger 
+                            <TabsTrigger
                                 value="history"
-                                className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700 font-medium"
+                                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
                             >
-                                <HistoryIcon className="w-5 h-5 opacity-80" />
-                                <div className="flex flex-col items-start leading-none gap-1 text-left">
-                                    <span className="font-bold">History</span>
-                                    <span className="text-[10px] opacity-70 font-medium">Completed records</span>
-                                </div>
+                                <HistoryIcon className="w-5 h-5 opacity-80 shrink-0" />
+                                <span className="font-bold">History</span>
                                 <Badge variant="secondary" className={cn(
                                     "px-2.5 py-0.5 font-bold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                                    activeTab === "history"
-                                        ? "bg-white text-emerald-600 shadow-xs"
-                                        : "bg-green-100 text-green-800"
+                                    activeTab === "history" ? "bg-white text-emerald-600 shadow-xs" : "bg-green-100 text-green-800"
                                 )}>
-                                    {completed.length}
+                                    {historyCount}
                                 </Badge>
                             </TabsTrigger>
                         </TabsList>
 
-                        <div className="flex items-center gap-3 shrink-0">
-                            <span className="text-sm font-semibold text-slate-700">Indent Wise Filter:</span>
-                            <Select value={indentFilter} onValueChange={(val) => setIndentFilter(val as any)}>
-                                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
-                                    <SelectValue placeholder="No Filter" />
-                                </SelectTrigger>
-                                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
-                                    <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
-                                    <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
-                                    <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
-                                </SelectContent>
-                            </Select>
+                        <div className="relative w-full sm:flex-1 sm:min-w-[200px] sm:max-w-sm">
+                            <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-500" />
+                            <Input
+                                placeholder="Search Indent, Item, Vendor, PO, Invoice..."
+                                value={searchTerm}
+                                onChange={(e) => setSearchTerm(e.target.value)}
+                                className="h-9 pl-9 bg-card border-input focus:ring-ring focus:border-ring"
+                            />
+                        </div>
+
+                        <button
+                            type="button"
+                            onClick={() => setFilterDialogOpen(true)}
+                            className="inline-flex h-9 shrink-0 items-center gap-2 rounded-md border border-input bg-card px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
+                        >
+                            <SlidersHorizontal className="h-4 w-4" />
+                            Filters
+                            {activeFilterCount > 0 && (
+                                <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">{activeFilterCount}</span>
+                            )}
+                        </button>
+
+                        <ColumnSelector
+                            options={activeTab === "pending" ? PENDING_COLUMNS : HISTORY_COLUMNS}
+                            visible={columnPanel.visible}
+                            onToggle={columnPanel.toggle}
+                            onSelectAll={columnPanel.showAll}
+                            onHideAll={() => columnPanel.hideAll()}
+                        />
+
+                        <div className="flex items-center gap-2 w-full sm:w-auto sm:ml-auto">
+                            {activeTab === "pending" && selectedRecordIds.length > 1 && (
+                                <Button
+                                    onClick={handleBulkOpen}
+                                    size="sm"
+                                    className="h-9 px-3 bg-sidebar-primary hover:bg-sidebar-primary/90 text-sidebar-primary-foreground font-medium"
+                                >
+                                    Bulk Record ({selectedRecordIds.length})
+                                </Button>
+                            )}
+
+                            {activeTab === "history" && isAdmin && selectedHistoryIds.length > 1 && (
+                                <Button
+                                    onClick={handleOpenBulkEditHistory}
+                                    size="sm"
+                                    className="h-9 px-3 bg-amber-600 hover:bg-amber-700 text-white font-medium"
+                                >
+                                    <Pencil className="w-4 h-4 mr-1.5" /> Bulk Edit ({selectedHistoryIds.length})
+                                </Button>
+                            )}
                         </div>
                     </div>
                 </div>
 
-                {isLoading ? (
-                    <div className="flex flex-col items-center justify-center py-24 text-gray-500">
-                        <Loader2 className="w-8 h-8 animate-spin mb-4 text-black" />
-                        <p className="text-lg animate-pulse text-black font-medium">Loading records...</p>
-                    </div>
-                ) : (
-                    <>
-                        <TabsContent value="pending" className="mt-0 outline-none">
-                            {pending.length === 0 ? (
-                                <div className="text-center py-12 text-gray-500">
-                                    <p className="text-lg">No pending receipts</p>
-                                </div>
-                            ) : (
-                                <MaterialReceivedPending
-                                    pending={pending}
-                                    selectedRecordIds={selectedRecordIds}
-                                    setSelectedRecordIds={setSelectedRecordIds}
-                                    openModal={openModal}
-                                    selectedPendingColumns={selectedPendingColumns}
-                                    PENDING_COLUMNS={PENDING_COLUMNS}
-                                />
-                            )}
-                        </TabsContent>
+                {filterDialogOpen && (
+                    <div
+                        className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40 p-4"
+                        onClick={() => setFilterDialogOpen(false)}
+                    >
+                        <div
+                            role="dialog"
+                            aria-modal="true"
+                            aria-label="Filters"
+                            className="flex max-h-[90vh] w-full max-w-md flex-col rounded-xl bg-white shadow-xl"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="flex items-center justify-between border-b px-5 py-3.5">
+                                <h2 className="text-lg font-semibold text-slate-900">Filters</h2>
+                                <button
+                                    type="button"
+                                    onClick={() => setFilterDialogOpen(false)}
+                                    className="rounded-md p-1 text-muted-foreground hover:bg-accent"
+                                    aria-label="Close"
+                                >
+                                    <X className="h-4 w-4" />
+                                </button>
+                            </div>
 
-                        <TabsContent value="history" className="mt-6">
-                            {completed.length === 0 ? (
-                                <div className="text-center py-12 text-gray-500">
-                                    <p className="text-lg">No completed receipts</p>
+                            <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+                                <div className="space-y-1.5">
+                                    <label className="text-sm font-semibold text-slate-700">Indent Wise Filter</label>
+                                    <Select value={indentFilter} onValueChange={(val) => setIndentFilter(val as any)}>
+                                        <SelectTrigger className="w-full border-input bg-card">
+                                            <SelectValue placeholder="No Filter" />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="no_filter">No Filter</SelectItem>
+                                            <SelectItem value="increasing">Increasing</SelectItem>
+                                            <SelectItem value="decreasing">Decreasing</SelectItem>
+                                        </SelectContent>
+                                    </Select>
                                 </div>
-                            ) : (
-                                <MaterialReceivedHistory
-                                    completed={completed}
-                                    selectedHistoryColumns={selectedHistoryColumns}
-                                    HISTORY_COLUMNS={HISTORY_COLUMNS}
-                                    isAdmin={isAdmin}
-                                    onEdit={handleOpenEditHistory}
-                                    selectedHistoryIds={selectedHistoryIds}
-                                    setSelectedHistoryIds={setSelectedHistoryIds}
-                                />
-                            )}
-                        </TabsContent>
-                    </>
+
+                                <div className="space-y-1.5">
+                                    <label className="text-sm font-semibold text-slate-700">Location</label>
+                                    <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                                        <SelectTrigger className="w-full border-input bg-card">
+                                            <SelectValue placeholder="All Locations" />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="All">All Locations</SelectItem>
+                                            {warehouseOptions.map((loc) => (
+                                                <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                                            ))}
+                                        </SelectContent>
+                                    </Select>
+                                </div>
+                            </div>
+
+                            <div className="flex items-center justify-between border-t px-5 py-3">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setIndentFilter("no_filter");
+                                        setLocationFilter("All");
+                                    }}
+                                    className="text-sm font-medium text-slate-600 hover:text-slate-900"
+                                >
+                                    Clear All
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setFilterDialogOpen(false)}
+                                    className="h-9 rounded-md bg-primary px-5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+                                >
+                                    Done
+                                </button>
+                            </div>
+                        </div>
+                    </div>
                 )}
+
+                <TabsContent value="pending" className="mt-0 flex-1 flex flex-col min-h-0 outline-none">
+                    <MaterialReceivedPending
+                        pending={pendingRows}
+                        selectedRecordIds={selectedRecordIds}
+                        onToggleRecord={togglePendingRecord}
+                        onToggleAll={toggleAllPendingPage}
+                        openModal={openModal}
+                        columns={visiblePendingColumnsList}
+                        page={pendingPage}
+                        pageSize={pendingPageSize}
+                        totalCount={pendingCount}
+                        onPageChange={setPendingPage}
+                        onPageSizeChange={(s) => { setPendingPageSize(s); setPendingPage(1); }}
+                        loading={isLoading && activeTab === "pending"}
+                    />
+                </TabsContent>
+
+                <TabsContent value="history" className="mt-0 flex-1 flex flex-col min-h-0 outline-none">
+                    <MaterialReceivedHistory
+                        completed={historyRows}
+                        columns={visibleHistoryColumnsList}
+                        isAdmin={isAdmin}
+                        onEdit={handleOpenEditHistory}
+                        selectedHistoryIds={selectedHistoryIds}
+                        onToggleHistory={toggleHistoryRecord}
+                        onToggleAllHistory={toggleAllHistoryPage}
+                        page={historyPage}
+                        pageSize={historyPageSize}
+                        totalCount={historyCount}
+                        onPageChange={setHistoryPage}
+                        onPageSizeChange={(s) => { setHistoryPageSize(s); setHistoryPage(1); }}
+                        loading={isLoading && activeTab === "history"}
+                    />
+                </TabsContent>
             </Tabs>
 
             <Dialog open={open} onOpenChange={setOpen}>
-                <DialogContent className="max-w-4xl max-h-[95vh] sm:max-h-[90vh] flex flex-col p-6">
+                <DialogContent className="w-[calc(100%-2rem)] sm:max-w-4xl max-h-[85vh] sm:max-h-[90vh] flex flex-col p-4 sm:p-6">
                     <DialogHeader className="flex-shrink-0">
                         <DialogTitle>
                             {isBulkMode
@@ -1632,7 +1661,7 @@ export default function MaterialReceived() {
                                     <p className="text-xs text-amber-700">Per item share: ₹{getPkgTotals(commonData.pkgAmount, commonData.pkgGST, bulkItems.length).perItemPkgTotal.toFixed(2)}</p>
                                 </div>
 
-                                <div className="grid grid-cols-4 gap-3">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                                     <div className="space-y-1.5">
                                         <Label>Hydra Amt</Label>
                                         <Input
@@ -1686,8 +1715,8 @@ export default function MaterialReceived() {
                             onSubmit={handleSubmit}
                             className="flex-1 overflow-y-auto space-y-4 p-4 pb-8 pr-2"
                         >
-                            <div className="grid grid-cols-4 gap-3">
-                                <div className="space-y-1.5 col-span-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                                <div className="space-y-1.5 sm:col-span-2">
                                     <Label>Item Name</Label>
                                     <Input
                                         value={form.itemName}
@@ -1719,7 +1748,7 @@ export default function MaterialReceived() {
                                 </div>
                             </div>
 
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 <div className="space-y-1.5">
                                     <Label>
                                         Invoice Date <span className="text-red-500">*</span>
@@ -1757,7 +1786,7 @@ export default function MaterialReceived() {
                                 />
                             </div>
 
-                            <div className="grid grid-cols-3 gap-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                                 {qcField}
                                 {productClaimField}
                                 {form.productClaim === "yes" && productExpiryField}
@@ -1794,7 +1823,7 @@ export default function MaterialReceived() {
                             </div>
 
                             {form.damageReceived === "yes" && (
-                                <div className="grid grid-cols-3 gap-3 bg-red-50/50 p-3 rounded-lg border border-red-100">
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-red-50/50 p-3 rounded-lg border border-red-100">
                                     <div className="space-y-1.5">
                                         <Label className="text-red-900 font-medium">Damaged Qty <span className="text-red-500">*</span></Label>
                                         <Input
@@ -1842,7 +1871,7 @@ export default function MaterialReceived() {
                                 </div>
                             )}
 
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 <div className="space-y-1.5">
                                     <Label>Received Item Image</Label>
                                     <input
@@ -1926,7 +1955,7 @@ export default function MaterialReceived() {
 
                             <div className="space-y-3">
                                 <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 border-b pb-1 mb-2">Others Payment Head</h3>
-                                <div className="grid grid-cols-4 gap-3">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                                     <div className="space-y-1.5">
                                         <Label>Hydra Amount</Label>
                                         <Input
@@ -1990,7 +2019,7 @@ export default function MaterialReceived() {
                                 </div>
                             </div>
 
-                            <div className="grid grid-cols-3 gap-3 bg-amber-50 p-3 rounded-lg border border-amber-100">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-amber-50 p-3 rounded-lg border border-amber-100">
                                 <div className="space-y-1.5">
                                     <Label>Packaging Amount</Label>
                                     <Input
@@ -2046,15 +2075,15 @@ export default function MaterialReceived() {
                         </form>
                     )}
 
-                    <DialogFooter className="flex-shrink-0 pt-2 border-t">
-                        <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+                    <DialogFooter className="shrink-0 flex-col-reverse sm:flex-row gap-2 pt-2 border-t">
+                        <Button type="button" variant="outline" onClick={() => setOpen(false)} className="w-full sm:w-auto">
                             Cancel
                         </Button>
                         {isBulkMode ? (
                             <Button 
                                 onClick={handleBulkSubmit}
                                 disabled={isSubmitting || bulkItems.some(i => !i.receivedQty || !i.qcRequirement || (i.damageReceived === "yes" && (!i.damagedQty || !i.damageReason)))} 
-                                className="bg-amber-600 hover:bg-amber-700 text-white"
+                                className="w-full sm:w-auto bg-amber-600 hover:bg-amber-700 text-white"
                             >
                                 {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
                                 Submit Bulk
@@ -2063,7 +2092,7 @@ export default function MaterialReceived() {
                             <Button
                                 onClick={handleSubmit}
                                 disabled={!formValid || isSubmitting}
-                                className="bg-amber-600 hover:bg-amber-700 text-white"
+                                className="w-full sm:w-auto bg-amber-600 hover:bg-amber-700 text-white"
                             >
                                 {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
                                 Submit Receipt
@@ -2075,8 +2104,8 @@ export default function MaterialReceived() {
 
             {/* Admin: Edit History record modal */}
             <Dialog open={openEditModal} onOpenChange={setOpenEditModal}>
-                <DialogContent className="max-w-md bg-white">
-                    <DialogHeader>
+                <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md max-h-[85vh] flex flex-col p-4 sm:p-6 bg-white">
+                    <DialogHeader className="shrink-0">
                         <DialogTitle className="text-amber-950">
                             Edit Material Received — {editingRecord?.data?.liftNo}
                         </DialogTitle>
@@ -2084,7 +2113,7 @@ export default function MaterialReceived() {
                             ⚠️ Received Qty / QC Required edits are blocked once this lift has reached Serial Generation / Receipt in Tally, or once QC/Repair has recorded any progress.
                         </p>
                     </DialogHeader>
-                    <div className="space-y-4 py-2">
+                    <div className="flex-1 overflow-y-auto space-y-4 py-2 pr-1 -mr-1">
                         <div className="space-y-1.5">
                             <Label className="text-xs font-semibold text-slate-700">Invoice Number</Label>
                             <Input
@@ -2131,9 +2160,9 @@ export default function MaterialReceived() {
                             )}
                         </div>
                     </div>
-                    <DialogFooter>
-                        <Button variant="outline" onClick={() => setOpenEditModal(false)} disabled={isSavingEdit}>Cancel</Button>
-                        <Button onClick={handleSaveEditHistory} disabled={isSavingEdit} className="bg-amber-600 hover:bg-amber-700 text-white">
+                    <DialogFooter className="shrink-0 flex-col-reverse sm:flex-row gap-2 pt-2">
+                        <Button variant="outline" onClick={() => setOpenEditModal(false)} disabled={isSavingEdit} className="w-full sm:w-auto">Cancel</Button>
+                        <Button onClick={handleSaveEditHistory} disabled={isSavingEdit} className="w-full sm:w-auto bg-amber-600 hover:bg-amber-700 text-white">
                             {isSavingEdit ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : null}
                             Save Changes
                         </Button>
@@ -2143,8 +2172,8 @@ export default function MaterialReceived() {
 
             {/* Admin: Bulk-edit multiple History records at once */}
             <Dialog open={openBulkEditModal} onOpenChange={setOpenBulkEditModal}>
-                <DialogContent className="max-w-md bg-white">
-                    <DialogHeader>
+                <DialogContent className="w-[calc(100%-2rem)] sm:max-w-md max-h-[85vh] flex flex-col p-4 sm:p-6 bg-white">
+                    <DialogHeader className="shrink-0">
                         <DialogTitle className="text-amber-950">
                             Bulk Edit — {selectedHistoryIds.length} records
                         </DialogTitle>
@@ -2152,10 +2181,10 @@ export default function MaterialReceived() {
                             Applies the same Invoice Number / Bill Attachment to every selected record. Leave a field unchanged to keep each record's existing value.
                         </p>
                     </DialogHeader>
-                    <div className="space-y-4 py-2">
+                    <div className="flex-1 overflow-y-auto space-y-4 py-2 pr-1 -mr-1">
                         <div className="max-h-28 overflow-y-auto rounded-lg border bg-slate-50 px-3 py-2 text-xs text-slate-600 space-y-1">
                             {selectedHistoryIds.map((id) => {
-                                const rec = recordMap.get(id);
+                                const rec = selectedHistoryMap.get(id);
                                 return (
                                     <div key={id} className="flex justify-between">
                                         <span>{rec?.data?.indentNumber || "-"}</span>
@@ -2183,9 +2212,9 @@ export default function MaterialReceived() {
                             />
                         </div>
                     </div>
-                    <DialogFooter>
-                        <Button variant="outline" onClick={() => setOpenBulkEditModal(false)} disabled={isSavingBulkEdit}>Cancel</Button>
-                        <Button onClick={handleSaveBulkEditHistory} disabled={isSavingBulkEdit} className="bg-amber-600 hover:bg-amber-700 text-white">
+                    <DialogFooter className="shrink-0 flex-col-reverse sm:flex-row gap-2 pt-2">
+                        <Button variant="outline" onClick={() => setOpenBulkEditModal(false)} disabled={isSavingBulkEdit} className="w-full sm:w-auto">Cancel</Button>
+                        <Button onClick={handleSaveBulkEditHistory} disabled={isSavingBulkEdit} className="w-full sm:w-auto bg-amber-600 hover:bg-amber-700 text-white">
                             {isSavingBulkEdit ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : null}
                             Save Changes
                         </Button>

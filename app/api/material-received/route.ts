@@ -5,167 +5,114 @@ import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/planne
 import { resolveGodown, pushToIms } from "@/lib/ims-sync";
 import { isGodownLabel } from "@/lib/godowns";
 
-// Short-lived in-memory cache for this stage's raw fetch (lifts + cancellations) —
-// same pattern as app/api/dashboard/route.ts. 45s TTL means bursts of GETs within that
-// window (same warm instance) reuse the already-fetched data instead of re-querying
-// Supabase. Cleared on a successful write below so a user's own change is reflected
-// immediately on their next load, instead of waiting out the TTL.
-const MATERIAL_RECEIVED_CACHE_TTL_MS = 45_000;
-let materialReceivedRawCache: { lifts: any[]; cancelledNos: Set<string>; expiresAt: number } | null = null;
-
-async function fetchRawMaterialReceivedData() {
-  // 1. Fetch all lift dispatches (Stage 6 completed). Paginated in 1000-row pages —
-  // pfms_lift is already at PostgREST's default 1000-row cap, so an unpaginated
-  // select here would start silently dropping the oldest lifts as it grows further
-  // (same bypass pattern as app/api/dashboard/route.ts).
-  const lifts: any[] = [];
-  {
-    let page = 0;
-    const pageSize = 1000;
-    let hasMore = true;
-    while (hasMore) {
-      const { data: pageLifts, error: liftError } = await supabase
-        .from("pfms_lift")
-        .select(`
-          *,
-          materialReceived:pfms_material-received (*),
-          transporterFollowUp:pfms_transporter-follow-up(status),
-          indent:pfms_indent_generation!inner (
-            indentNo,
-            warehouseLocation,
-            itemName,
-            itemCode,
-            quantity,
-            purchaser,
-            negotiation:pfms_negotiation (
-              selectedVendorName
-            ),
-            poEntry:pfms_po-entry (
-              poNumber,
-              poCopy,
-              pkgAmount,
-              pkgGST
-            )
-          )
-        `)
-        .order("timestamp", { ascending: false })
-        .range(page * pageSize, (page + 1) * pageSize - 1);
-
-      if (liftError) throw liftError;
-      if (!pageLifts || pageLifts.length === 0) {
-        hasMore = false;
-      } else {
-        lifts.push(...pageLifts);
-        hasMore = pageLifts.length === pageSize;
-        page++;
-      }
-    }
-  }
-
-  // Fetch cancellations
-  const { data: cancelledList } = await supabase
-    .from("pfms_order-cancellation")
-    .select("indentNo");
-  const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-  return { lifts, cancelledNos };
+// Shared filter params for both RPCs so tab badges and rows always agree.
+// See sql-queries/2026-12-21_material-received-rpc-pagination.sql.
+function feedFilterParams(params: URLSearchParams) {
+  const search = (params.get("search") || "").trim();
+  const location = params.get("location") || "All";
+  const role = params.get("role") || "";
+  const records = params.get("records") || "";
+  const access = (records || "ALL").trim().toUpperCase();
+  return {
+    p_role: role,
+    p_access: role.toUpperCase() === "ADMIN" ? "ALL" : access,
+    p_location: location,
+    p_search: search || null,
+  };
 }
 
-export async function GET() {
+function mapRpcRow(row: any) {
+  return {
+    id: row.id,
+    rowIndex: null,
+    stage: 7,
+    status: row.status,
+    data: {
+      indentNumber: row.indentNumber || "",
+      liftNo: row.liftNo || "",
+      vendorName: row.vendorName || "-",
+      poNumber: row.poNumber || "-",
+      nextFollowUpDate: row.nextFollowUpDate || "",
+      remarks: row.remarks || "",
+      itemName: row.itemName || "",
+      liftingQty: row.liftingQty ?? 0,
+      transporterName: row.transporterName || "",
+      vehicleNo: row.vehicleNo || "",
+      contactNo: row.contactNo || "",
+      lrNo: row.lrNo || "",
+      dispatchDate: row.dispatchDate || "",
+      freightAmount: row.freightAmount ?? "",
+      advanceAmount: row.advanceAmount ?? "",
+      paymentDate: row.paymentDate || "",
+      paymentStatus: row.paymentStatus || "",
+      biltyCopy: row.biltyCopy || "",
+      poCopy: row.poCopy || "",
+      warehouse: row.warehouse || "",
+      invoiceNumber: row.invoiceNumber || "",
+      qcRequirement: row.qcRequirement || "",
+      planned6: row.planned6 || "",
+      actual6: row.actual6 || null,
+      invoiceType: row.invoiceType || "",
+      receivedQty: row.receivedQty ?? "",
+      invoiceDate: row.invoiceDate || "",
+      extraFreight: row.extraFreight ?? "",
+      receivedItemImage: row.receivedItemImage || "",
+      billAttachment: row.billAttachment || "",
+      paymentAmountHydra: row.paymentAmountHydra ?? "",
+      paymentAmountLabour: row.paymentAmountLabour ?? "",
+      paymentAmountHamali: row.paymentAmountHamali ?? "",
+      receiptLiftNumber: row.receiptLiftNumber || row.liftNo || "",
+      damagedQty: row.damagedQty ?? "",
+      damageReason: row.damageReason || "",
+      damageImage: row.damageImage || "",
+      productClaim: row.productClaim || "",
+      warrantyClaim: row.warrantyClaim || "",
+      duration: row.duration ?? "",
+      warrantyExpiry: row.warrantyExpiry || "",
+      productExpiry: row.productExpiry || "",
+      purchaser: row.purchaser || null,
+      godownLocation: row.godownLocation || "",
+    },
+  };
+}
+
+export async function GET(request: NextRequest) {
   try {
-    let raw: { lifts: any[]; cancelledNos: Set<string> };
-    if (materialReceivedRawCache && materialReceivedRawCache.expiresAt > Date.now()) {
-      raw = materialReceivedRawCache;
-    } else {
-      raw = await fetchRawMaterialReceivedData();
-      materialReceivedRawCache = { ...raw, expiresAt: Date.now() + MATERIAL_RECEIVED_CACHE_TTL_MS };
+    const { searchParams: params } = new URL(request.url);
+    const tab = params.get("tab") === "history" ? "completed" : "pending";
+    const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(params.get("pageSize") || "25", 10) || 25));
+    const indentFilter = params.get("indentFilter") || "no_filter";
+    const feedParams = feedFilterParams(params);
+
+    const { data: countsRow, error: countsError } = await supabase
+      .rpc("pfms_material_received_counts", feedParams)
+      .single();
+    if (countsError) throw countsError;
+
+    const pendingCount = Number((countsRow as any)?.pending_count) || 0;
+    const historyCount = Number((countsRow as any)?.history_count) || 0;
+
+    if (params.get("counts") === "true") {
+      return NextResponse.json({ success: true, pendingCount, historyCount });
     }
-    const { lifts, cancelledNos } = raw;
 
-    const mappedData = (lifts || [])
-      .filter((row: any) => row.plannedMaterialRcd !== null)
-      .map((row: any) => {
-        const indent = row.indent || {};
-        const negotiation = Array.isArray(indent.negotiation) ? (indent.negotiation[0] || {}) : (indent.negotiation || {});
-        const poEntry = Array.isArray(indent.poEntry) ? (indent.poEntry[0] || {}) : (indent.poEntry || {});
-        const matRecd = Array.isArray(row.materialReceived) ? (row.materialReceived[0] || null) : (row.materialReceived || null);
-        const tfuArray = row.transporterFollowUp;
-        const tfu = Array.isArray(tfuArray) ? (tfuArray[0] || null) : (tfuArray || null);
+    const { data: rows, error } = await supabase.rpc("pfms_material_received_page", {
+      ...feedParams,
+      p_tab: tab,
+      p_sort_desc: indentFilter === "decreasing",
+      p_limit: pageSize,
+      p_offset: (page - 1) * pageSize,
+    });
+    if (error) throw error;
 
-        let status = null;
-        if (matRecd) {
-          status = "completed";
-        } else if (tfu && tfu.status === "received") {
-          status = "pending";
-        }
-
-        if (!status) return null;
-
-        return {
-          id: `${indent.indentNo || ""}_${row.liftNo || ""}`,
-          rowIndex: null,
-          stage: 7,
-          status: status,
-          data: {
-            indentNumber: indent.indentNo || "",
-            liftNo: row.liftNo || "",
-            vendorName: negotiation.selectedVendorName || "-",
-            poNumber: poEntry.poNumber || "-",
-            nextFollowUpDate: row.followUpDate || "",
-            remarks: row.remarks || "",
-            itemName: indent.itemName || "",
-            liftingQty: row.liftingQty || 0,
-            transporterName: row.transporterName || "",
-            vehicleNo: row.vehicleNo || "",
-            contactNo: row.contactNo || "",
-            lrNo: row.lrNo || "",
-            dispatchDate: row.dispatchDate || "",
-            freightAmount: row.freightAmount || "",
-            advanceAmount: row.advanceAmount || "",
-            paymentDate: row.paymentDate || "",
-            paymentStatus: row.paymentStatus || "",
-            biltyCopy: row.biltyCopy || "",
-            poCopy: poEntry.poCopy || "",
-            warehouse: indent.warehouseLocation || "",
-
-            invoiceNumber: matRecd ? (matRecd.invoiceNumber || "") : "",
-            qcRequirement: matRecd ? (matRecd.qcRequired || "") : "",
-            planned6: row.plannedMaterialRcd || "",
-            actual6: matRecd ? matRecd.timestamp : null,
-
-            invoiceType: matRecd ? (matRecd.invoiceType || "") : "",
-            receivedQty: matRecd ? (matRecd.receivedQty || "") : "",
-            invoiceDate: matRecd ? (matRecd.invoiceDate || "") : "",
-            extraFreight: matRecd ? (matRecd.extraFreight || "") : "",
-            receivedItemImage: matRecd ? (matRecd.receivedItemImage || "") : "",
-            billAttachment: matRecd ? (matRecd.billAttachment || "") : "",
-            paymentAmountHydra: matRecd ? (matRecd.hydraAmt || "") : "",
-            paymentAmountLabour: matRecd ? (matRecd.labourAmt || "") : "",
-            paymentAmountHamali: matRecd ? (matRecd.hamaliAmt || "") : "",
-            receiptLiftNumber: row.liftNo || "",
-            damagedQty: matRecd ? (matRecd.damagedQty || "") : "",
-            damageReason: matRecd ? (matRecd.damageReason || "") : "",
-            damageImage: matRecd ? (matRecd.damageImage || "") : "",
-            productClaim: matRecd ? (matRecd.productExpiry || "") : "",
-            warrantyClaim: matRecd ? (matRecd.warranty || "") : "",
-            duration: matRecd ? (matRecd.warrantyDuration || "") : "",
-            warrantyExpiry: matRecd ? (matRecd.warrantyExpiry || "") : "",
-            productExpiry: matRecd ? (matRecd.productExpiryDate || "") : "",
-            purchaser: indent.purchaser || null,
-            godownLocation: matRecd ? (matRecd.godownLocation || "") : "",
-          }
-        };
-      })
-      .filter((row: any) => row !== null)
-      .filter((row: any) => {
-        if (row.status === "pending" && cancelledNos.has(row.data.indentNumber)) {
-          return false;
-        }
-        return true;
-      });
-
-    return NextResponse.json({ success: true, data: mappedData });
-
+    return NextResponse.json({
+      success: true,
+      data: (rows || []).map(mapRpcRow),
+      totalCount: tab === "pending" ? pendingCount : historyCount,
+      pendingCount,
+      historyCount,
+    });
   } catch (error: any) {
     console.error("Error in material-received GET:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -322,7 +269,6 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      materialReceivedRawCache = null;
       return NextResponse.json({ success: true });
     }
 
@@ -578,7 +524,6 @@ export async function POST(request: NextRequest) {
       // anything that doesn't get through; it's idempotent per lift).
       await Promise.all(movements.map((m) => pushToIms("pfms-receipt", { liftNo: m.liftNo, locationCode: m.godown })));
 
-      materialReceivedRawCache = null;
       return NextResponse.json({ success: true });
     }
 

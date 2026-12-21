@@ -1,13 +1,7 @@
 "use client";
 
 import React from "react";
-import {
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+import PaginatedTable from "@/components/paginated-table";
 import { parseSheetDate, cn, formatDateTimeDash } from "@/lib/utils";
 
 const formatDateDash = (date: any) => formatDateTimeDash(date);
@@ -37,81 +31,100 @@ const calculateDelay = (planned: any, actual: any) => {
 
 interface TransporterFollowUpHistoryProps {
   completed: any[];
-  historyColumns: { key: string; label: string }[];
+  columns: readonly { readonly key: string; readonly label: string }[];
   safeValue: (val: any) => string;
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (pageSize: number) => void;
+  loading?: boolean;
 }
 
 export default function TransporterFollowUpHistory({
   completed,
-  historyColumns,
+  columns,
   safeValue,
+  page,
+  pageSize,
+  totalCount,
+  onPageChange,
+  onPageSizeChange,
+  loading,
 }: TransporterFollowUpHistoryProps) {
   return (
-    <div className="border rounded-lg overflow-auto shadow-sm flex-1 relative h-full">
-      <table className="w-full caption-bottom text-sm border-separate border-spacing-0">
-        <TableHeader className="sticky top-0 z-30 bg-slate-900 shadow-sm border-none [&_th]:h-12">
-          <TableRow className="bg-slate-900 hover:bg-slate-900 border-none">
-            {historyColumns.map(c => (
-              <TableHead key={c.key} className="sticky top-0 z-20 bg-slate-900 border-none px-4 py-3 text-center font-semibold text-white uppercase whitespace-nowrap">
-                {c.label}
-              </TableHead>
-            ))}
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {completed.map(rec => (
-            <TableRow key={rec.id} className="even:bg-slate-50/30 hover:bg-indigo-50/15 transition-colors border-b border-slate-100">
-              {historyColumns.map((c) => {
-                const val = rec.data[c.key];
-
-                if (c.key === "delay") {
-                  const delayVal = calculateDelay(rec.data.plannedDate, rec.data.actualDate);
-                  return (
-                    <TableCell key={c.key} className={cn(
-                      "text-center border-b px-4 py-2 font-medium",
-                      delayVal !== "0" && delayVal !== "-" && "text-amber-700 font-bold",
-                      delayVal === "0" && "text-emerald-700 font-semibold"
-                    )}>
-                      {delayVal}
-                    </TableCell>
-                  );
-                }
-
-                if (c.key === "lrCopy") {
-                  return (
-                    <TableCell key={c.key} className="text-center border-b px-4 py-2">
-                      {val && val.trim() !== "" ? (
-                        <a
-                          href={val}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-blue-600 underline"
-                        >
-                          View
-                        </a>
-                      ) : "-"}
-                    </TableCell>
-                  );
-                }
-
-                if (["plannedDate", "actualDate", "expectedDeliveryDate", "lastFollowUpDate", "nextFollowUpDate"].includes(c.key)) {
-                  return (
-                    <TableCell key={c.key} className="text-center border-b px-4 py-2 text-slate-700">
-                      {formatDateDash(val)}
-                    </TableCell>
-                  );
-                }
-
-                return (
-                  <TableCell key={c.key} className="text-center border-b px-4 py-2 text-slate-700">
-                    {safeValue(val)}
-                  </TableCell>
-                );
-              })}
-            </TableRow>
+    <PaginatedTable
+      items={completed}
+      getRowKey={(rec: any) => rec.id}
+      recordLabel="records"
+      pageSizeOptions={[25, 50, 100]}
+      fillHeight
+      server={{ page, pageSize, totalCount, onPageChange, onPageSizeChange, loading }}
+      renderHeader={() => (
+        <tr className="hover:bg-transparent border-none bg-accent text-accent-foreground">
+          {columns.map((c) => (
+            <th
+              key={c.key}
+              className="bg-accent border-b border-border px-4 py-3 text-center font-bold uppercase text-[11px] tracking-wider whitespace-nowrap"
+            >
+              {c.label}
+            </th>
           ))}
-        </TableBody>
-      </table>
-    </div>
+        </tr>
+      )}
+      renderRow={(rec: any) => (
+        <tr className="even:bg-muted/30 hover:bg-accent/30 transition-colors border-b border-border">
+          {columns.map((c) => {
+            const val = rec.data[c.key];
+            if (c.key === "delay") {
+              const delayVal = calculateDelay(rec.data.plannedDate, rec.data.actualDate);
+              return (
+                <td
+                  key={c.key}
+                  className={cn(
+                    "text-center border-b border-border px-4 py-2 font-medium whitespace-nowrap",
+                    delayVal !== "0" && delayVal !== "-" && "text-amber-700 font-bold",
+                    delayVal === "0" && "text-emerald-700 font-semibold"
+                  )}
+                >
+                  {delayVal}
+                </td>
+              );
+            }
+            if (c.key === "lrCopy") {
+              return (
+                <td key={c.key} className="text-center border-b border-border px-4 py-2 whitespace-nowrap">
+                  {val && String(val).trim() !== "" ? (
+                    <a href={val} target="_blank" rel="noreferrer" className="text-primary hover:underline font-medium">
+                      View
+                    </a>
+                  ) : (
+                    "-"
+                  )}
+                </td>
+              );
+            }
+            if (["plannedDate", "actualDate", "expectedDeliveryDate", "lastFollowUpDate", "nextFollowUpDate"].includes(c.key)) {
+              return (
+                <td key={c.key} className="text-center border-b border-border px-4 py-2 text-foreground whitespace-nowrap">
+                  {formatDateDash(val)}
+                </td>
+              );
+            }
+            return (
+              <td
+                key={c.key}
+                className={cn(
+                  "text-center border-b border-border px-4 py-2 text-foreground whitespace-nowrap",
+                  (c.key === "indentNumber" || c.key === "poNumber" || c.key === "liftNo") && "font-mono"
+                )}
+              >
+                {safeValue(val)}
+              </td>
+            );
+          })}
+        </tr>
+      )}
+    />
   );
 }

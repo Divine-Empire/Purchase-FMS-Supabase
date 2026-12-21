@@ -26,21 +26,13 @@ import { toast } from "sonner";
 import { X, Loader2, FileText, Upload } from "lucide-react";
 import { cn, getFmsTimestamp } from "@/lib/utils";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
-import { getCachedIndentDropdowns, loadIndentDropdowns } from "@/lib/indent-dropdowns";
-import { Check, ChevronsUpDown } from "lucide-react";
 import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
+  getCachedIndentOptions,
+  getCachedItemCategories,
+  loadIndentOptions,
+  loadItemCategories,
+} from "@/lib/indent-dropdowns";
+import { Combobox, ItemSearchCombobox } from "@/components/item-search-combobox";
 
 interface CreateIndentPendingProps {
   pending: any[];
@@ -54,93 +46,6 @@ interface CreateIndentPendingProps {
   onPageChange: (page: number) => void;
   onPageSizeChange: (pageSize: number) => void;
   loading?: boolean;
-}
-
-// Defined at module scope (not inside CreateIndentPending) so its identity stays stable
-// across re-renders — a component defined inside another component's render body gets a
-// new function reference every render, which makes React unmount+remount it (and its
-// whole Popover/Command DOM subtree) on every keystroke anywhere in the parent form.
-// That was causing noticeable typing lag in the create/edit indent forms.
-function Combobox({
-  options,
-  value,
-  onChange,
-  placeholder,
-  searchPlaceholder,
-  disabled,
-}: {
-  options: string[];
-  value: string;
-  onChange: (value: string) => void;
-  placeholder: string;
-  searchPlaceholder: string;
-  disabled?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button
-          variant="outline"
-          role="combobox"
-          aria-expanded={open}
-          className={cn("w-full justify-between font-normal", !value && "text-muted-foreground")}
-          disabled={disabled}
-        >
-          <span className="truncate">
-            {value
-              ? options.find((option) => option === value) || value
-              : placeholder}
-          </span>
-          <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent className="w-[--radix-popover-trigger-width] p-0">
-        <Command>
-          <CommandInput placeholder={searchPlaceholder} />
-          {/* shortcut: stopPropagation keeps mouse-wheel scroll working — Radix Dialog's body
-              scroll-lock otherwise intercepts wheel events before they reach this Popover's
-              portal content, since it renders outside the Dialog's own DOM subtree. */}
-          <CommandList
-            className="max-h-[250px] overflow-y-auto"
-            onWheel={(e) => e.stopPropagation()}
-            onTouchMove={(e) => e.stopPropagation()}
-          >
-            <CommandEmpty>
-              {/* Selection is restricted to existing Item Master entries — no inline
-                  "create new" here. A missing item has to be added by an admin on the
-                  Master page first (where it goes through the duplicate-name/code check),
-                  so indents can never carry a typo'd or unregistered item name. */}
-              <div className="py-3 px-4 text-xs text-slate-500">
-                No matching item. Ask an admin to add it under Master &rarr; Items first.
-              </div>
-            </CommandEmpty>
-            <CommandGroup>
-              {options.map((option) => (
-                <CommandItem
-                  key={option}
-                  value={option}
-                  onSelect={() => {
-                    onChange(option);
-                    setOpen(false);
-                  }}
-                >
-                  <Check
-                    className={cn(
-                      "mr-2 h-4 w-4",
-                      value === option ? "opacity-100" : "opacity-0"
-                    )}
-                  />
-                  {option}
-                </CommandItem>
-              ))}
-            </CommandGroup>
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
-  );
 }
 
 export default function CreateIndentPending({
@@ -210,40 +115,41 @@ export default function CreateIndentPending({
   const [warehouseOptions, setWarehouseOptions] = useState<string[]>([]);
   // Fetch "UOM" options from Dropdown sheet column N (Index 13)
   const [uomOptions, setUomOptions] = useState<string[]>([]);
-  // Fetch dropdown data for Category (D), Item Name (E), Item Code (C)
-  const [dropdownData, setDropdownData] = useState<Array<{ itemCode: string; category: string; itemName: string }>>([]);
+  const [categoryOptions, setCategoryOptions] = useState<string[]>([]);
 
-  // Lazy: only fetched the first time the Create or Edit modal is actually opened, not on
-  // every pending-list page view — shares the cache with Indent Approval (lib/indent-dropdowns.ts).
+  // Lazy: only fetched the first time the Create or Edit modal is actually opened —
+  // lean options (~400 B) + categories list; items are searched server-side per keystroke.
   useEffect(() => {
     if (!openCreateModal && !editOpen) return;
-    const cached = getCachedIndentDropdowns();
-    if (cached) {
-      setCreatedByOptions(cached.createdByOptions);
-      setWarehouseOptions(cached.warehouseOptions);
-      setUomOptions(cached.uomOptions);
-      setDropdownData(cached.dropdownData);
-      return;
+    const cachedOpts = getCachedIndentOptions();
+    if (cachedOpts) {
+      setCreatedByOptions(cachedOpts.createdByOptions);
+      setWarehouseOptions(cachedOpts.warehouseOptions);
+      setUomOptions(cachedOpts.uomOptions);
     }
+    const cachedCats = getCachedItemCategories();
+    if (cachedCats) setCategoryOptions(cachedCats);
+    if (cachedOpts && cachedCats) return;
+
     let cancelled = false;
-    loadIndentDropdowns().then((data) => {
-      if (cancelled) return;
-      setCreatedByOptions(data.createdByOptions);
-      setWarehouseOptions(data.warehouseOptions);
-      setUomOptions(data.uomOptions);
-      setDropdownData(data.dropdownData);
-    });
+    if (!cachedOpts) {
+      loadIndentOptions().then((data) => {
+        if (cancelled) return;
+        setCreatedByOptions(data.createdByOptions);
+        setWarehouseOptions(data.warehouseOptions);
+        setUomOptions(data.uomOptions);
+      });
+    }
+    if (!cachedCats) {
+      loadItemCategories().then((cats) => {
+        if (cancelled) return;
+        setCategoryOptions(cats);
+      });
+    }
     return () => {
       cancelled = true;
     };
   }, [openCreateModal, editOpen]);
-
-  const categoryOptions = useMemo(() => [...new Set(dropdownData.map(item => item.category))].filter(Boolean), [dropdownData]);
-
-  const getItemsByCategory = (category: string) => {
-    const items = dropdownData.filter(item => item.category === category);
-    return Array.from(new Map(items.map(item => [item.itemName, item])).values());
-  };
 
   // Item selection is restricted to existing Item Master entries (see the Combobox above) —
   // there is no longer an inline "create new item" path here. New items must be added by an
@@ -397,20 +303,21 @@ export default function CreateIndentPending({
       }
 
       if (field === "itemName") {
-        const selectedItem = dropdownData.find(
-          d => d.category === item.category && d.itemName === value
-        );
-
-        return {
-          ...item,
-          itemName: value,
-          itemCode: selectedItem?.itemCode || ""
-        };
+        return { ...item, itemName: value };
       }
 
       return { ...item, [field]: value };
     });
     setItemForm({ ...itemForm, items: updatedItems });
+  };
+
+  const selectItem = (index: number, itemName: string, itemCode: string) => {
+    setItemForm((prev) => ({
+      ...prev,
+      items: prev.items.map((item, i) =>
+        i === index ? { ...item, itemName, itemCode } : item
+      ),
+    }));
   };
 
   const handleEditRecord = (record: any) => {
@@ -814,12 +721,12 @@ export default function CreateIndentPending({
 
                     <div className="space-y-1.5">
                       <Label>Item Name</Label>
-                      <Combobox
-                        options={item.category ? getItemsByCategory(item.category).map(i => i.itemName) : []}
+                      <ItemSearchCombobox
+                        category={item.category}
                         value={item.itemName}
-                        onChange={(val) => updateItem(index, "itemName", val)}
-                        placeholder={item.category ? "Select or type item" : "Select category first"}
-                        searchPlaceholder="Search or create item..."
+                        onSelect={(selected) => selectItem(index, selected.itemName, selected.itemCode || "")}
+                        placeholder={item.category ? "Select item" : "Select category first"}
+                        searchPlaceholder="Search item name or code..."
                         disabled={!item.category}
                       />
                     </div>
@@ -989,21 +896,18 @@ export default function CreateIndentPending({
 
                 <div className="space-y-1.5">
                   <Label>Item Name</Label>
-                  <Combobox
-                    options={editFormData.category ? getItemsByCategory(editFormData.category).map(i => i.itemName) : []}
+                  <ItemSearchCombobox
+                    category={editFormData.category}
                     value={editFormData.itemName}
-                    onChange={(val) => {
-                      const selectedItem = dropdownData.find(
-                        d => d.category === editFormData.category && d.itemName === val
-                      );
-                      setEditFormData({
-                        ...editFormData,
-                        itemName: val,
-                        itemCode: selectedItem?.itemCode || ""
-                      });
-                    }}
+                    onSelect={(selected) =>
+                      setEditFormData((prev) => ({
+                        ...prev,
+                        itemName: selected.itemName,
+                        itemCode: selected.itemCode || "",
+                      }))
+                    }
                     placeholder={editFormData.category ? "Select item" : "Select category first"}
-                    searchPlaceholder="Search item..."
+                    searchPlaceholder="Search item name or code..."
                     disabled={!editFormData.category}
                   />
                 </div>

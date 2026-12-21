@@ -264,6 +264,65 @@ export async function GET(request: Request) {
       });
     }
 
+    // Lean option lists for Create Indent / Indent Approval (~400 B, zero items) — replaces
+    // loading the full ~5300-item catalog on mount now that pickers use section=item-search.
+    if (section === "indent-options") {
+      const dropdownRows = await fetchAllRows("pfms_dropdown", "category, value");
+      const optionsByCategory: Record<string, string[]> = {};
+      for (const row of dropdownRows as any[]) {
+        const cat = row.category?.trim();
+        const val = row.value?.trim();
+        if (!cat || !val) continue;
+        if (!optionsByCategory[cat]) optionsByCategory[cat] = [];
+        if (!optionsByCategory[cat].includes(val)) optionsByCategory[cat].push(val);
+      }
+      const getOptions = (category: string) => optionsByCategory[category] || [];
+      return NextResponse.json({
+        success: true,
+        data: {
+          createdByOptions: getOptions("Created By"),
+          warehouseOptions: getOptions("Wharehouse"),
+          uomOptions: getOptions("UOM"),
+          purchaserOptions: getOptions("Purchaser"),
+        },
+      });
+    }
+
+    // Server-side item picker search (max 100 rows, optional category filter) — mirrors
+    // LTO's ItemSearchMenu pattern so modals never download the full 5k+ item catalog.
+    if (section === "item-search") {
+      const q = (searchParams.get("q") || "").trim();
+      const category = (searchParams.get("category") || "").trim();
+      const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "100", 10) || 100));
+      const embed = category
+        ? "lto_item_commons!inner(item_category, purchaser)"
+        : "lto_item_commons(item_category, purchaser)";
+
+      let query = ltoSupabase
+        .from("lto_items")
+        .select(`item_code, item_name, ${embed}`);
+      if (category) query = query.eq("lto_item_commons.item_category", category);
+      if (q) {
+        const escaped = q.toUpperCase().replace(/[\\%_]/g, "\\$&");
+        query = query.ilike("search_text", `%${escaped}%`);
+      }
+      query = query.order("item_name", { ascending: true }).limit(limit);
+
+      const { data: rows, error } = await query;
+      if (error) throw error;
+
+      const items = (rows || [])
+        .map(withCommonFields)
+        .filter((r: any) => r.item_name)
+        .map((r: any) => ({
+          itemCode: (r.item_code || "").trim(),
+          category: (r.item_category || "").trim(),
+          itemName: (r.item_name || "").trim(),
+          purchaser: (r.purchaser || "").trim(),
+        }));
+      return NextResponse.json({ success: true, data: { items } });
+    }
+
     // Lightweight payload for the Create Indent form (stage-pages/create-indent/
     // create-indent-pending.tsx): just the 3 small dropdown categories it needs plus a
     // trimmed item catalog projection (code/category/name/purchaser only, not the full

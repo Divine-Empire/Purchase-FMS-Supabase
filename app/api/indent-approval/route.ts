@@ -26,7 +26,63 @@ function feedFilterParams(params: URLSearchParams) {
   };
 }
 
-function mapRpcRow(row: any) {
+type CatalogItemStatus = {
+  isRegistered: boolean;
+  isNewItem: boolean;
+  catalogCategory: string;
+};
+
+// Checks lto_items only for the item names on the CURRENT page (max 25-100 rows) so the
+// Indent Approval page no longer has to download the entire 5k+ item catalog on mount.
+async function lookupCatalogStatus(itemNames: string[]): Promise<Map<string, CatalogItemStatus>> {
+  const uniqueNames = Array.from(new Set(itemNames.map((n) => (n || "").trim()).filter(Boolean)));
+  const statusMap = new Map<string, CatalogItemStatus>();
+  if (uniqueNames.length === 0) return statusMap;
+
+  const variants = Array.from(new Set(uniqueNames.flatMap((n) => [n, n.toUpperCase(), n.toLowerCase()])));
+  const { data: rows, error } = await ltoSupabase
+    .from("lto_items")
+    .select("item_name, item_code, lto_item_commons(item_category)")
+    .in("item_name", variants);
+  if (error) throw error;
+
+  const recordRow = (r: any) => {
+    const key = (r?.item_name || "").trim().toLowerCase();
+    if (!key || statusMap.has(key)) return;
+    const itemCode = (r.item_code || "").trim();
+    const common = r.lto_item_commons || {};
+    statusMap.set(key, {
+      isRegistered: true,
+      isNewItem: !itemCode,
+      catalogCategory: (common.item_category || "").trim(),
+    });
+  };
+  for (const r of rows || []) recordRow(r);
+
+  // Fallback for rare mixed-case names that missed exact/upper/lower .in() matching.
+  const missing = uniqueNames.filter((n) => !statusMap.has(n.toLowerCase()));
+  if (missing.length > 0) {
+    const fallbackResults = await Promise.all(
+      missing.map((name) => {
+        const escaped = name.replace(/[\\%_]/g, "\\$&");
+        return ltoSupabase
+          .from("lto_items")
+          .select("item_name, item_code, lto_item_commons(item_category)")
+          .ilike("item_name", escaped)
+          .limit(1)
+          .maybeSingle();
+      })
+    );
+    for (const res of fallbackResults) {
+      if (res.data) recordRow(res.data);
+    }
+  }
+
+  return statusMap;
+}
+
+function mapRpcRow(row: any, catalogStatus?: Map<string, CatalogItemStatus>) {
+  const statusEntry = catalogStatus?.get((row.itemName || "").trim().toLowerCase());
   return {
     id: `${row.indentNo}-${row.db_id}`,
     dbId: row.db_id,
@@ -53,6 +109,9 @@ function mapRpcRow(row: any) {
       remarks: row.remarks,
       attachment: row.attachment,
       purchaser: row.purchaser || null,
+      isRegistered: catalogStatus ? Boolean(statusEntry?.isRegistered) : true,
+      isNewItem: catalogStatus ? Boolean(statusEntry?.isNewItem) : false,
+      catalogCategory: statusEntry?.catalogCategory || "",
     },
   };
 }
@@ -89,9 +148,13 @@ export async function GET(request: NextRequest) {
     });
     if (error) throw error;
 
+    const catalogStatus = tab === "pending"
+      ? await lookupCatalogStatus((rows || []).map((r: any) => r.itemName))
+      : undefined;
+
     return NextResponse.json({
       success: true,
-      data: (rows || []).map(mapRpcRow),
+      data: (rows || []).map((r: any) => mapRpcRow(r, catalogStatus)),
       totalCount,
       pendingCount: (countsRow as any)?.pending_count || 0,
       historyCount: (countsRow as any)?.completed_count || 0,

@@ -53,25 +53,16 @@ import {
   TabsList,
   TabsTrigger,
 } from "@/components/ui/tabs";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
-import { Check, ChevronsUpDown } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
-import { loadIndentDropdowns } from "@/lib/indent-dropdowns";
+import {
+  loadIndentOptions,
+  loadItemCategories,
+  invalidateIndentDropdowns,
+} from "@/lib/indent-dropdowns";
+import { Combobox, ItemSearchCombobox } from "@/components/item-search-combobox";
 import { useDebounce } from "@/hooks/use-debounce";
 import { useColumnVisibility } from "@/hooks/use-column-visibility";
 import { ColumnSelector } from "@/components/column-selector";
@@ -107,81 +98,6 @@ const HISTORY_COLUMNS = [
   { key: "remarks", label: "Remarks", icon: FileText },
 ] as const;
 
-// Defined at module scope (not inside Stage2) so its identity stays stable across
-// re-renders — a component defined inside another component's render body gets a new
-// function reference every render, which makes React unmount+remount it (and its whole
-// Popover/Command DOM subtree) on every keystroke anywhere in the parent form. That was
-// the cause of the typing lag in the edit modal below.
-function Combobox({
-  options,
-  value,
-  onChange,
-  placeholder,
-  searchPlaceholder,
-  disabled,
-}: {
-  options: string[];
-  value: string;
-  onChange: (value: string) => void;
-  placeholder: string;
-  searchPlaceholder: string;
-  disabled?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button
-          type="button"
-          variant="outline"
-          role="combobox"
-          aria-expanded={open}
-          className={cn("w-full justify-between font-normal", !value && "text-muted-foreground")}
-          disabled={disabled}
-        >
-          <span className="truncate">{value || placeholder}</span>
-          <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent className="w-[--radix-popover-trigger-width] p-0">
-        <Command>
-          <CommandInput placeholder={searchPlaceholder} />
-          {/* shortcut: stopPropagation keeps mouse-wheel scroll working — Radix Dialog's body
-              scroll-lock otherwise intercepts wheel events before they reach this Popover's
-              portal content, since it renders outside the Dialog's own DOM subtree. */}
-          <CommandList
-            className="max-h-[250px] overflow-y-auto"
-            onWheel={(e) => e.stopPropagation()}
-            onTouchMove={(e) => e.stopPropagation()}
-          >
-            <CommandEmpty>
-              <div className="py-3 px-4 text-xs text-slate-500">
-                No matching item. Ask an admin to add it under Master &rarr; Items first.
-              </div>
-            </CommandEmpty>
-            <CommandGroup>
-              {options.map((option) => (
-                <CommandItem
-                  key={option}
-                  value={option}
-                  onSelect={() => {
-                    onChange(option);
-                    setOpen(false);
-                  }}
-                >
-                  <Check className={cn("mr-2 h-4 w-4", value === option ? "opacity-100" : "opacity-0")} />
-                  {option}
-                </CommandItem>
-              ))}
-            </CommandGroup>
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
-  );
-}
-
 export default function Stage2() {
   const { role, records: recordsAccess } = useAuth();
   const isAdmin = role?.toUpperCase() === "ADMIN";
@@ -202,15 +118,14 @@ export default function Stage2() {
     approvedQty: "",
   });
   const [warehouseOptions, setWarehouseOptions] = useState<string[]>([]);
-  const [dropdownData, setDropdownData] = useState<Array<{ itemCode: string; category: string; itemName: string; purchaser: string }>>([]);
   const [purchaserOptions, setPurchaserOptions] = useState<string[]>([]);
+  const [categoryOptions, setCategoryOptions] = useState<string[]>([]);
 
   useEffect(() => {
     let cancelled = false;
-    loadIndentDropdowns().then((data) => {
+    loadIndentOptions().then((data) => {
       if (cancelled) return;
       setWarehouseOptions(data.warehouseOptions);
-      setDropdownData(data.dropdownData);
       setPurchaserOptions(data.purchaserOptions);
     });
     return () => {
@@ -218,53 +133,8 @@ export default function Stage2() {
     };
   }, []);
 
-  const categoryOptions = useMemo(
-    () => [...new Set(dropdownData.map((item) => item.category))].filter(Boolean),
-    [dropdownData]
-  );
-
-  const getItemsByCategory = (category: string) => {
-    const items = dropdownData.filter((item) => item.category === category);
-    return Array.from(new Map(items.map((item) => [item.itemName, item])).values());
-  };
-
-  // lto_items (the shared Lead-To-Order/OTP/Service item catalog — dropdownData below is
-  // sourced from it, see app/api/dropdowns/route.ts) is also PFMS's item catalog now. An
-  // indent can be raised (from Create Indent, or automatically from OTP) against a name
-  // that's either (a) not in the catalog at all yet, or (b) in the catalog but still "New"
-  // — synced in with just a name, item_code blank. (a) can't be approved until someone adds
-  // the item to Item Master or re-maps this indent to the correct, already-registered item
-  // (Fix Item modal, below). (b) can't be approved until an admin picks its Category +
-  // Purchaser so a code can be generated (Resolve New Item modal, below) — see
-  // app/api/indent-approval/route.ts's "resolveNewItem" action.
-  const registeredItemNames = useMemo(
-    () => new Set(dropdownData.map((item) => item.itemName.trim().toLowerCase())),
-    [dropdownData]
-  );
-
-  // Name (lowercased) -> itemCode, for the catalog rows that DO exist — used to tell a
-  // genuinely-unregistered item apart from a registered-but-still-"New" one.
-  const itemCodeByName = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const item of dropdownData) {
-      const key = item.itemName.trim().toLowerCase();
-      if (!map.has(key)) map.set(key, (item.itemCode || "").trim());
-    }
-    return map;
-  }, [dropdownData]);
-
-  const categoryByName = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const item of dropdownData) {
-      const key = item.itemName.trim().toLowerCase();
-      if (!map.has(key) && item.category) map.set(key, item.category);
-    }
-    return map;
-  }, [dropdownData]);
-
-  const isNewItem = (name: string) => {
-    const key = (name || "").trim().toLowerCase();
-    return registeredItemNames.has(key) && !itemCodeByName.get(key);
+  const ensureCategoriesLoaded = () => {
+    loadItemCategories().then((cats) => setCategoryOptions(cats));
   };
 
   const [openFixItemModal, setOpenFixItemModal] = useState(false);
@@ -273,6 +143,7 @@ export default function Stage2() {
   const [fixFormData, setFixFormData] = useState({ category: "", itemName: "", itemCode: "" });
 
   const handleOpenFixItem = (record: any) => {
+    ensureCategoriesLoaded();
     setFixingRecord(record);
     setFixFormData({ category: "", itemName: "", itemCode: "" });
     setOpenFixItemModal(true);
@@ -356,10 +227,7 @@ export default function Stage2() {
       setOpenResolveNewItemModal(false);
       setNewItemsToResolve([]);
       if (failures.length < newItemsToResolve.length) {
-        const refreshed = await loadIndentDropdowns(true);
-        setWarehouseOptions(refreshed.warehouseOptions);
-        setDropdownData(refreshed.dropdownData);
-        setPurchaserOptions(refreshed.purchaserOptions);
+        invalidateIndentDropdowns();
       }
       await fetchData();
     } catch (err: any) {
@@ -370,6 +238,7 @@ export default function Stage2() {
   };
 
   const handleOpenEditHistory = (record: any) => {
+    ensureCategoriesLoaded();
     setEditingRecord(record);
     setEditFormData({
       category: record.data.category || "",
@@ -659,9 +528,7 @@ export default function Stage2() {
   const isFormValid = true;
 
   const handleOpenApprovalModal = () => {
-    const unregistered = selectedItems.filter(
-      (r) => !registeredItemNames.has((r.data.itemName || "").trim().toLowerCase())
-    );
+    const unregistered = selectedItems.filter((r) => r.data.isRegistered === false);
     if (unregistered.length > 0) {
       const names = Array.from(new Set(unregistered.map((r) => r.data.itemName))).join(", ");
       toast.error("Can't approve — item(s) not in Item Master", {
@@ -670,13 +537,17 @@ export default function Stage2() {
       return;
     }
 
-    const newItems = selectedItems.filter((r) => isNewItem(r.data.itemName || ""));
+    const newItems = selectedItems.filter((r) => r.data.isNewItem === true);
     if (newItems.length > 0) {
-      const distinctNames = Array.from(new Set(newItems.map((r) => (r.data.itemName || "").trim())));
+      const categoryByItem = new Map<string, string>();
+      for (const r of newItems) {
+        const name = (r.data.itemName || "").trim();
+        if (!categoryByItem.has(name)) categoryByItem.set(name, r.data.catalogCategory || "");
+      }
       setNewItemsToResolve(
-        distinctNames.map((itemName) => ({
+        Array.from(categoryByItem.entries()).map(([itemName, category]) => ({
           itemName,
-          category: categoryByName.get(itemName.toLowerCase()) || "",
+          category,
           purchaser: "",
         }))
       );
@@ -872,7 +743,6 @@ export default function Stage2() {
             toggleRecord={toggleRecord}
             toggleAll={toggleAll}
             columns={visiblePendingColumnsList}
-            registeredItemNames={registeredItemNames}
             onFixItem={handleOpenFixItem}
             page={pendingPage}
             pageSize={pendingPageSize}
@@ -1109,25 +979,18 @@ export default function Stage2() {
 
             <div className="space-y-1.5">
               <Label className="text-xs font-semibold text-slate-700">Item Name</Label>
-              <Combobox
-                options={
-                  editFormData.category
-                    ? getItemsByCategory(editFormData.category).map((i) => i.itemName)
-                    : []
-                }
+              <ItemSearchCombobox
+                category={editFormData.category}
                 value={editFormData.itemName}
-                onChange={(val) => {
-                  const selectedItem = dropdownData.find(
-                    (d) => d.category === editFormData.category && d.itemName === val
-                  );
+                onSelect={(selectedItem) =>
                   setEditFormData((prev) => ({
                     ...prev,
-                    itemName: val,
-                    itemCode: selectedItem?.itemCode || "",
-                  }));
-                }}
+                    itemName: selectedItem.itemName,
+                    itemCode: selectedItem.itemCode || "",
+                  }))
+                }
                 placeholder={editFormData.category ? "Select item" : "Select category first"}
-                searchPlaceholder="Search item..."
+                searchPlaceholder="Search item name or code..."
                 disabled={!editFormData.category}
               />
             </div>
@@ -1221,25 +1084,18 @@ export default function Stage2() {
 
             <div className="space-y-1.5">
               <Label className="text-xs font-semibold text-slate-700">Item Name</Label>
-              <Combobox
-                options={
-                  fixFormData.category
-                    ? getItemsByCategory(fixFormData.category).map((i) => i.itemName)
-                    : []
-                }
+              <ItemSearchCombobox
+                category={fixFormData.category}
                 value={fixFormData.itemName}
-                onChange={(val) => {
-                  const selectedItem = dropdownData.find(
-                    (d) => d.category === fixFormData.category && d.itemName === val
-                  );
+                onSelect={(selectedItem) =>
                   setFixFormData((prev) => ({
                     ...prev,
-                    itemName: val,
-                    itemCode: selectedItem?.itemCode || "",
-                  }));
-                }}
+                    itemName: selectedItem.itemName,
+                    itemCode: selectedItem.itemCode || "",
+                  }))
+                }
                 placeholder={fixFormData.category ? "Select item" : "Select category first"}
-                searchPlaceholder="Search item..."
+                searchPlaceholder="Search item name or code..."
                 disabled={!fixFormData.category}
               />
             </div>

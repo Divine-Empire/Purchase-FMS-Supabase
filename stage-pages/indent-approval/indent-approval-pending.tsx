@@ -15,15 +15,10 @@ interface IndentApprovalPendingProps {
   toggleRecord: (record: any) => void;
   toggleAll: () => void;
   columns: readonly { readonly key: string; readonly label: string; readonly icon: any }[];
-  // Item names (trimmed, lowercased) that exist in lto_items — the shared Lead-To-Order/
-  // OTP/Service item catalog, now PFMS's catalog too (see app/api/dropdowns/route.ts).
-  // Indents raised automatically from OTP (otp_indent_creation, via lib/pfms.ts's
-  // tryCreatePfmsIndent) can still carry an item name that was never added to the catalog
-  // at all. Those rows still land here (visible, not silently dropped) so a purchaser can
-  // see them, but can't be approved until fixed — see onFixItem (for a truly unregistered
-  // name) and indent-approval.tsx's Resolve New Item modal (for a registered-but-still-
-  // "New"/blank-code item).
-  registeredItemNames: Set<string>;
+  // `record.data.isRegistered` is computed server-side in app/api/indent-approval/route.ts
+  // only for the rows on the current page (max 25-100 rows). Indents raised automatically
+  // from OTP can carry an item name not in lto_items yet; they stay visible in red and can't
+  // be approved until fixed via onFixItem.
   onFixItem: (record: any) => void;
   page: number;
   pageSize: number;
@@ -39,7 +34,6 @@ export default function IndentApprovalPending({
   toggleRecord,
   toggleAll,
   columns: visibleColumns,
-  registeredItemNames,
   onFixItem,
   page,
   pageSize,
@@ -77,7 +71,7 @@ export default function IndentApprovalPending({
         )}
         renderRow={(record: any) => {
           const isSelected = selectedRecords.includes(record.id);
-          const isUnregistered = !registeredItemNames.has((record.data.itemName || "").trim().toLowerCase());
+          const isUnregistered = record.data.isRegistered === false;
           return (
             <tr
               className={cn(

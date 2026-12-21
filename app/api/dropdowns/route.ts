@@ -264,6 +264,22 @@ export async function GET(request: Request) {
       });
     }
 
+    // Lean vendor names + payment terms for Update 3 Vendors — avoids downloading the full
+    // ~1.96 MB no-section payload (and its 5k+ lto_items catalog).
+    if (section === "update-3-vendors-options") {
+      const [vendorRows, paymentTermsOptions] = await Promise.all([
+        fetchAllRows("pfms_vendor-master", '"Vendor List"'),
+        fetchDropdownCategoryOptions("Payment Terms (Stage3)"),
+      ]);
+      const vendorListOptions = Array.from(
+        new Set((vendorRows || []).map((r: any) => r["Vendor List"]?.trim()).filter(Boolean))
+      );
+      return NextResponse.json({
+        success: true,
+        data: { vendorListOptions, paymentTermsOptions },
+      });
+    }
+
     // Lean godown list for Material Received (~100 B) — replaces calling the full ~1.96 MB
     // no-section GET just to populate the Receiving godown dropdown.
     if (section === "material-received-options") {

@@ -1,15 +1,9 @@
 "use client";
 
 import React from "react";
-import {
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 import { Shield, ShieldCheck, FileText, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import PaginatedTable from "@/components/paginated-table";
 import { parseSheetDate, cn, formatDateTimeDash } from "@/lib/utils";
 
 const formatDateDash = (date: any) => formatDateTimeDash(date);
@@ -39,72 +33,99 @@ const calculateDelay = (planned: any, actual: any) => {
 
 interface Update3VendorsHistoryProps {
   completed: any[];
-  selectedColumns: string[];
-  baseColumns: any[];
+  columns: readonly { readonly key: string; readonly label: string }[];
   isAdmin?: boolean;
   onEdit?: (record: any) => void;
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (pageSize: number) => void;
+  loading?: boolean;
 }
 
 export default function Update3VendorsHistory({
   completed,
-  selectedColumns,
-  baseColumns,
+  columns,
   isAdmin,
   onEdit,
-}: Update3VendorsHistoryProps) {  return (
-    <div className="border border-indigo-100 rounded-xl overflow-auto flex-1 shadow-xs relative h-full bg-white">
-      <table className="w-full caption-bottom text-sm border-separate border-spacing-0">
-        <TableHeader className="sticky top-0 z-30 bg-slate-900 shadow-xs border-none text-white">
-          <TableRow className="bg-slate-900 hover:bg-slate-900 border-none">
-            {isAdmin && (
-              <TableHead className="w-20 text-center text-sm font-bold text-white sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-4 py-3 whitespace-nowrap">Edit</TableHead>
-            )}
-            <TableHead className="w-12 text-center text-sm font-bold text-white sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-4 py-3 whitespace-nowrap">#</TableHead>
-            {baseColumns
-              .filter((c) => selectedColumns.includes(c.accessorKey))
-              .map((col) => (
-                <TableHead key={col.accessorKey} className="sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-4 py-3 text-white font-bold whitespace-nowrap text-sm">
-                  <div className="flex items-center gap-2 text-white">
-                    {col.header}
-                  </div>
-                </TableHead>
-              ))}
-            <TableHead className="sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-4 py-3 text-white font-bold whitespace-nowrap text-sm">Vendor</TableHead>
-            <TableHead className="sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-4 py-3 text-white font-bold whitespace-nowrap text-sm">Rate/Qty</TableHead>
-            <TableHead className="sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-4 py-3 text-white font-bold whitespace-nowrap text-sm">Payment Terms</TableHead>
-            <TableHead className="sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-4 py-3 text-white font-bold whitespace-nowrap text-sm">Exp. Delivery</TableHead>
-            <TableHead className="sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-4 py-3 text-white font-bold whitespace-nowrap text-sm">Warranty/Guarantee</TableHead>
-            <TableHead className="sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-4 py-3 text-white font-bold whitespace-nowrap text-sm">Attachment</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {completed.map((record, recordIdx) => {
-            const rowBg = recordIdx % 2 === 0 ? "bg-white" : "bg-indigo-50/10";
-            const vendors = [];
-            for (let i = 1; i <= 3; i++) {
-              const name = record.data[`vendor${i}Name`];
-              if (name) {
-                vendors.push({
-                  name,
-                  rate: record.data[`vendor${i}Rate`],
-                  terms: record.data[`vendor${i}Terms`],
-                  delivery: record.data[`vendor${i}DeliveryDate`],
-                  warrantyType: record.data[`vendor${i}WarrantyType`],
-                  warrantyFrom: record.data[`vendor${i}WarrantyFrom`],
-                  warrantyTo: record.data[`vendor${i}WarrantyTo`],
-                  attachment: record.data[`vendor${i}Attachment`],
-                });
-              }
-            }
+  page,
+  pageSize,
+  totalCount,
+  onPageChange,
+  onPageSizeChange,
+  loading,
+}: Update3VendorsHistoryProps) {
+  return (
+    <PaginatedTable
+      items={completed}
+      getRowKey={(rec: any) => rec.id}
+      recordLabel="indents"
+      pageSizeOptions={[25, 50, 100]}
+      fillHeight
+      server={{ page, pageSize, totalCount, onPageChange, onPageSizeChange, loading }}
+      renderHeader={() => (
+        <tr className="hover:bg-transparent border-none bg-accent text-accent-foreground">
+          {isAdmin && (
+            <th className="sticky left-0 z-40 w-20 text-center font-bold bg-accent border-b border-border px-3 py-3 whitespace-nowrap uppercase text-[11px] tracking-wider">
+              Edit
+            </th>
+          )}
+          <th className="w-12 text-center font-bold bg-accent border-b border-border px-3 py-3 whitespace-nowrap uppercase text-[11px] tracking-wider">
+            #
+          </th>
+          {columns.map((col) => (
+            <th
+              key={col.key}
+              className="bg-accent border-b border-border px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider text-center"
+            >
+              {col.label}
+            </th>
+          ))}
+          <th className="bg-accent border-b border-border px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider text-left">Vendor</th>
+          <th className="bg-accent border-b border-border px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider text-center">Rate/Qty</th>
+          <th className="bg-accent border-b border-border px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider text-center">Payment Terms</th>
+          <th className="bg-accent border-b border-border px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider text-center">Exp. Delivery</th>
+          <th className="bg-accent border-b border-border px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider text-center">Warranty/Guarantee</th>
+          <th className="bg-accent border-b border-border px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider text-center">Attachment</th>
+        </tr>
+      )}
+      renderRow={(record: any, recordIdx: number) => {
+        const rowBg = recordIdx % 2 === 0 ? "bg-card" : "bg-muted/20";
+        const vendors: any[] = [];
+        for (let i = 1; i <= 3; i++) {
+          const name = record.data[`vendor${i}Name`];
+          if (name) {
+            vendors.push({
+              name,
+              rate: record.data[`vendor${i}Rate`],
+              terms: record.data[`vendor${i}Terms`],
+              delivery: record.data[`vendor${i}DeliveryDate`],
+              warrantyType: record.data[`vendor${i}WarrantyType`],
+              warrantyFrom: record.data[`vendor${i}WarrantyFrom`],
+              warrantyTo: record.data[`vendor${i}WarrantyTo`],
+              attachment: record.data[`vendor${i}Attachment`],
+            });
+          }
+        }
 
-            if (vendors.length === 0) return null;
+        if (vendors.length === 0) {
+          vendors.push({ name: "-", rate: "", terms: "", delivery: "", warrantyType: "", attachment: "" });
+        }
 
-            return vendors.map((v, idx) => (
-              <TableRow key={`${record.id}-v${idx + 1}`} className={cn(rowBg, "hover:bg-indigo-50/30 transition-colors border-b border-indigo-50/80 last:border-0")}>
+        const displayIndex = (page - 1) * pageSize + recordIdx + 1;
+
+        return (
+          <>
+            {vendors.map((v, idx) => (
+              <tr
+                key={`${record.id}-v${idx + 1}`}
+                className={cn(rowBg, "hover:bg-accent/30 transition-colors")}
+              >
                 {idx === 0 && (
                   <>
                     {isAdmin && (
-                      <TableCell rowSpan={vendors.length} className="text-center border-b border-indigo-50/80 px-4 py-3">
+                      <td rowSpan={vendors.length} className="sticky left-0 z-20 bg-card text-center border-b border-border px-3 py-2 align-middle">
                         <Button
                           variant="outline"
                           size="sm"
@@ -113,85 +134,89 @@ export default function Update3VendorsHistory({
                         >
                           <Pencil className="w-3 h-3 mr-1" /> Edit
                         </Button>
-                      </TableCell>
+                      </td>
                     )}
-                    <TableCell rowSpan={vendors.length} className="text-center font-bold text-indigo-950 text-sm border-b border-indigo-50/80 px-4 py-3">
-                      {recordIdx + 1}
-                    </TableCell>
-                    {baseColumns
-                      .filter((c) => selectedColumns.includes(c.accessorKey))
-                      .map((col) => {
-                        const isDelay = col.accessorKey === "delay2" || col.accessorKey === "delay";
-                        const delayVal = isDelay ? calculateDelay(record.data.planned2 || record.data.plannedDate, record.data.actual2 || record.data.actualDate) : null;
-                        return (
-                          <TableCell key={col.accessorKey} rowSpan={vendors.length} className={cn(
-                            "text-sm font-medium border-b border-indigo-50/80 px-4 py-3",
-                            col.accessorKey === "indentNumber" && "font-bold text-indigo-950",
+                    <td rowSpan={vendors.length} className="text-center font-semibold text-muted-foreground border-b border-border px-3 py-2 align-middle">
+                      {displayIndex}
+                    </td>
+                    {columns.map((col) => {
+                      const isDelay = col.key === "delay2";
+                      const delayVal = isDelay ? calculateDelay(record.data.planned2, record.data.actual2) : null;
+                      const val = record.data[col.key];
+                      return (
+                        <td
+                          key={col.key}
+                          rowSpan={vendors.length}
+                          className={cn(
+                            "border-b border-border px-4 py-2 text-center align-middle whitespace-nowrap",
+                            col.key === "indentNumber" && "font-mono font-bold text-foreground",
                             isDelay && delayVal !== "0" && delayVal !== "-" && "text-amber-700 font-bold",
-                            isDelay && delayVal === "0" && "text-emerald-700 font-semibold",
-                            col.accessorKey !== "indentNumber" && !isDelay && "text-slate-600"
-                          )}>
-                            {col.accessorKey === "leadTime"
-                              ? `${record.data[col.accessorKey] || 0} days`
-                              : isDelay
-                                ? delayVal
-                                : (col.accessorKey === "planned2" || col.accessorKey === "actual2" || col.accessorKey === "plannedDate" || col.accessorKey === "actualDate")
-                                  ? formatDateDash(record.data[col.accessorKey])
-                                  : (col.cell ? col.cell({ getValue: () => record.data[col.accessorKey] }) : String(record.data[col.accessorKey] ?? "-"))}
-                          </TableCell>
-                        );
-                      })}
+                            isDelay && delayVal === "0" && "text-emerald-700 font-semibold"
+                          )}
+                        >
+                          {col.key === "leadTime"
+                            ? `${val || 0} days`
+                            : isDelay
+                              ? delayVal
+                              : col.key === "planned2" || col.key === "actual2"
+                                ? formatDateDash(val)
+                                : col.key === "img"
+                                  ? val ? (
+                                      <a href={val} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline font-medium">
+                                        View
+                                      </a>
+                                    ) : "-"
+                                  : val !== "" && val !== null && val !== undefined ? String(val) : "-"}
+                        </td>
+                      );
+                    })}
                   </>
                 )}
-                <TableCell className="text-sm font-semibold text-indigo-950 border-b border-indigo-50/80 px-4 py-3 whitespace-nowrap">{v.name}</TableCell>
-                <TableCell className="text-sm font-semibold text-slate-700 border-b border-indigo-50/80 px-4 py-3 whitespace-nowrap">
-                  {v.rate ? `₹${parseFloat(v.rate).toFixed(2)}` : "-"}
-                </TableCell>
-                <TableCell className="text-sm font-medium text-slate-650 border-b border-indigo-50/80 px-4 py-3">{v.terms || "-"}</TableCell>
-                <TableCell className="text-sm font-medium text-slate-650 border-b border-indigo-50/80 px-4 py-3 whitespace-nowrap">
+                <td className="font-semibold text-foreground border-b border-border px-4 py-2 whitespace-nowrap">{v.name}</td>
+                <td className="font-semibold text-foreground border-b border-border px-4 py-2 text-center whitespace-nowrap">
+                  {v.rate !== "" && v.rate !== null && v.rate !== undefined ? `₹${parseFloat(v.rate).toFixed(2)}` : "-"}
+                </td>
+                <td className="text-muted-foreground border-b border-border px-4 py-2 text-center whitespace-nowrap">{v.terms || "-"}</td>
+                <td className="text-muted-foreground border-b border-border px-4 py-2 text-center whitespace-nowrap">
                   {v.delivery ? formatDateDash(v.delivery) : "-"}
-                </TableCell>
-                <TableCell className="text-sm font-medium text-slate-650 border-b border-indigo-50/80 px-4 py-3">
+                </td>
+                <td className="text-muted-foreground border-b border-border px-4 py-2 text-center">
                   {v.warrantyType ? (
-                    <div className="flex flex-col text-xs min-w-[120px]">
-                      <div className="flex items-center gap-1">
+                    <div className="inline-flex flex-col text-xs min-w-[110px]">
+                      <div className="flex items-center justify-center gap-1">
                         {v.warrantyType === "warranty" ? (
                           <Shield className="w-3.5 h-3.5 text-indigo-600" />
                         ) : (
                           <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
                         )}
-                        <span className="font-semibold capitalize text-indigo-950">{v.warrantyType}</span>
+                        <span className="font-semibold capitalize text-foreground">{v.warrantyType}</span>
                       </div>
                       {v.warrantyFrom && v.warrantyTo && (
-                        <span className="text-slate-500 font-medium">
+                        <span className="text-muted-foreground">
                           {formatDateDash(v.warrantyFrom)} – {formatDateDash(v.warrantyTo)}
                         </span>
                       )}
                     </div>
-                  ) : (
-                    "-"
-                  )}
-                </TableCell>
-                <TableCell className="text-sm font-medium border-b border-indigo-50/80 px-4 py-3">
+                  ) : "-"}
+                </td>
+                <td className="border-b border-border px-4 py-2 text-center whitespace-nowrap">
                   {v.attachment ? (
                     <a
                       href={v.attachment}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="flex items-center gap-1 text-indigo-600 text-xs font-semibold hover:underline hover:text-indigo-800"
+                      className="inline-flex items-center gap-1 text-primary text-xs font-semibold hover:underline"
                     >
-                      <FileText className="w-3.5 h-3.5 text-indigo-600" />
+                      <FileText className="w-3.5 h-3.5" />
                       <span>View</span>
                     </a>
-                  ) : (
-                    "-"
-                  )}
-                </TableCell>
-              </TableRow>
-            ));
-          })}
-        </TableBody>
-      </table>
-    </div>
+                  ) : "-"}
+                </td>
+              </tr>
+            ))}
+          </>
+        );
+      }}
+    />
   );
 }

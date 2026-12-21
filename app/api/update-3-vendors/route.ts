@@ -20,139 +20,116 @@ async function findUnregisteredVendors(names: (string | null | undefined)[]): Pr
   return wanted.filter((n) => !registered.has(n.toLowerCase()));
 }
 
-// Short-lived in-memory cache for this stage's raw fetch (approvals + cancellations) —
-// same pattern as app/api/dashboard/route.ts. 45s TTL means bursts of GETs within that
-// window (same warm instance) reuse the already-fetched data instead of re-querying
-// Supabase. Cleared on a successful write below so a user's own change is reflected
-// immediately on their next load, instead of waiting out the TTL.
-const UPDATE_3_VENDORS_CACHE_TTL_MS = 45_000;
-let update3VendorsRawCache: { approvals: any[]; cancelledNos: Set<string>; expiresAt: number } | null = null;
-
-async function fetchRawUpdate3VendorsData() {
-  // Fetch all indent approvals and join with indent-generation + update-3-vendors.
-  // Paginated in 1000-row pages — pfms_indent-approval's "approved" rows already
-  // exceed PostgREST's default 1000-row cap, so an unpaginated select here was
-  // silently dropping the oldest ones (same bypass pattern as app/api/dashboard/route.ts).
-  const approvals: any[] = [];
-  {
-    let page = 0;
-    const pageSize = 1000;
-    let hasMore = true;
-    while (hasMore) {
-      const { data: pageApprovals, error } = await supabase
-        .from("pfms_indent-approval")
-        .select(`
-          *,
-          indent:pfms_indent_generation (
-            *,
-            update3Vendors:pfms_update-3-vendors(*)
-          )
-        `)
-        .ilike("status", "approved")
-        .order("timestamp", { ascending: false })
-        .range(page * pageSize, (page + 1) * pageSize - 1);
-
-      if (error) throw error;
-      if (!pageApprovals || pageApprovals.length === 0) {
-        hasMore = false;
-      } else {
-        approvals.push(...pageApprovals);
-        hasMore = pageApprovals.length === pageSize;
-        page++;
-      }
-    }
-  }
-
-  // Fetch cancellations
-  const { data: cancelledList } = await supabase
-    .from("pfms_order-cancellation")
-    .select("indentNo");
-  const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-  return { approvals, cancelledNos };
+// Shared filter params for both RPCs so tab badges and rows always agree.
+// See sql-queries/2026-12-21_update-3-vendors-rpc-pagination.sql.
+function feedFilterParams(params: URLSearchParams) {
+  const search = (params.get("search") || "").trim();
+  const location = params.get("location") || "All";
+  const role = params.get("role") || "";
+  const records = params.get("records") || "";
+  const access = (records || "ALL").trim().toUpperCase();
+  return {
+    p_role: role,
+    p_access: role.toUpperCase() === "ADMIN" ? "ALL" : access,
+    p_location: location,
+    p_search: search || null,
+  };
 }
 
-export async function GET() {
+function mapRpcRow(row: any) {
+  const hasVendorData = row.status === "completed";
+  return {
+    id: row.id,
+    dbId: row.db_id,
+    rowIndex: null,
+    stage: 3,
+    status: row.status,
+    createdAt: row.createdAt,
+    history: hasVendorData ? [{ stage: 3, date: row.actual2 || row.createdAt, data: {} }] : [],
+    data: {
+      indentNumber: row.indentNumber,
+      timestamp: row.timestamp,
+      createdBy: row.createdBy,
+      category: row.category,
+      itemName: row.itemName,
+      quantity: row.quantity,
+      warehouseLocation: row.warehouseLocation,
+      itemCode: row.itemCode,
+      leadTime: row.leadTime,
+      planned2: row.planned2,
+      actual2: row.actual2 || null,
+      delay2: null,
+      status: row.approvalStatus,
+      approvedQty: row.approvedQty,
+      vendorType: row.vendorType,
+      remarks: row.remarks,
+      img: row.img || "",
+      vendor1Name: row.vendor1Name || "",
+      vendor1Rate: row.vendor1Rate ?? "",
+      vendor1Terms: row.vendor1Terms || "",
+      vendor1DeliveryDate: row.vendor1DeliveryDate || "",
+      vendor1WarrantyType: row.vendor1WarrantyType || "",
+      vendor1WarrantyFrom: row.vendor1WarrantyFrom || "",
+      vendor1WarrantyTo: row.vendor1WarrantyTo || "",
+      vendor1Attachment: row.vendor1Attachment || "",
+      vendor2Name: row.vendor2Name || "",
+      vendor2Rate: row.vendor2Rate ?? "",
+      vendor2Terms: row.vendor2Terms || "",
+      vendor2DeliveryDate: row.vendor2DeliveryDate || "",
+      vendor2WarrantyType: row.vendor2WarrantyType || "",
+      vendor2WarrantyFrom: row.vendor2WarrantyFrom || "",
+      vendor2WarrantyTo: row.vendor2WarrantyTo || "",
+      vendor2Attachment: row.vendor2Attachment || "",
+      vendor3Name: row.vendor3Name || "",
+      vendor3Rate: row.vendor3Rate ?? "",
+      vendor3Terms: row.vendor3Terms || "",
+      vendor3DeliveryDate: row.vendor3DeliveryDate || "",
+      vendor3WarrantyType: row.vendor3WarrantyType || "",
+      vendor3WarrantyFrom: row.vendor3WarrantyFrom || "",
+      vendor3WarrantyTo: row.vendor3WarrantyTo || "",
+      vendor3Attachment: row.vendor3Attachment || "",
+      purchaser: row.purchaser || null,
+    },
+  };
+}
+
+export async function GET(request: NextRequest) {
   try {
-    let raw: { approvals: any[]; cancelledNos: Set<string> };
-    if (update3VendorsRawCache && update3VendorsRawCache.expiresAt > Date.now()) {
-      raw = update3VendorsRawCache;
-    } else {
-      raw = await fetchRawUpdate3VendorsData();
-      update3VendorsRawCache = { ...raw, expiresAt: Date.now() + UPDATE_3_VENDORS_CACHE_TTL_MS };
+    const { searchParams: params } = new URL(request.url);
+    const tab = params.get("tab") === "history" ? "completed" : "pending";
+    const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(params.get("pageSize") || "25", 10) || 25));
+    const indentFilter = params.get("indentFilter") || "no_filter";
+    const feedParams = feedFilterParams(params);
+
+    const { data: countsRow, error: countsError } = await supabase
+      .rpc("pfms_update_3_vendors_counts", feedParams)
+      .single();
+    if (countsError) throw countsError;
+
+    const pendingCount = Number((countsRow as any)?.pending_count) || 0;
+    const historyCount = Number((countsRow as any)?.history_count) || 0;
+
+    if (params.get("counts") === "true") {
+      return NextResponse.json({ success: true, pendingCount, historyCount });
     }
-    const { approvals, cancelledNos } = raw;
 
-    const mappedData = approvals
-      .filter((app: any) => app.indent && app.status?.toLowerCase() === "approved") // ensure generation row exists and status is approved
-      .map((app: any) => {
-        const row = app.indent;
-        const vendorArray = row.update3Vendors;
-        const hasVendorData = Array.isArray(vendorArray) ? vendorArray.length > 0 : !!vendorArray;
-        const vendorData = hasVendorData ? (Array.isArray(vendorArray) ? vendorArray[0] : vendorArray) : {};
+    const { data: rows, error } = await supabase.rpc("pfms_update_3_vendors_page", {
+      ...feedParams,
+      p_tab: tab,
+      p_sort_desc: indentFilter === "decreasing",
+      p_limit: pageSize,
+      p_offset: (page - 1) * pageSize,
+    });
+    if (error) throw error;
 
-        const status = hasVendorData ? "completed" : "pending";
-
-        return {
-          id: `${row.indentNo}-${row.id}`,
-          dbId: row.id,
-          rowIndex: null,
-          stage: 3,
-          status: status,
-          createdAt: app.timestamp, // completed date of Stage 2 (approved date)
-          history: hasVendorData ? [{ stage: 3, date: vendorData.timestamp || app.timestamp, data: {} }] : [],
-          data: {
-            indentNumber: row.indentNo,
-            timestamp: row.timestamp,
-            createdBy: row.createdBy,
-            category: row.category,
-            itemName: row.itemName,
-            quantity: row.quantity,
-            warehouseLocation: row.warehouseLocation,
-            itemCode: row.itemCode,
-            leadTime: row.leadTime,
-            planned2: app.plannedUpdateVendors, // plannedUpdateVendors from approval table
-            actual2: hasVendorData ? vendorData.timestamp : null, // timestamp from update-3-vendors
-            delay2: null,
-
-            status: app.status,
-            approvedQty: app.approvedQty,
-            vendorType: app.vendorType,
-            remarks: app.remarks,
-            img: row.attachment || app.imgOptional || "",
-
-            // Vendor 1
-            vendor1Name: hasVendorData ? (vendorData.vendor1Name || "") : "",
-            vendor1Rate: hasVendorData ? (vendorData.vendor1Rate || "") : "",
-            vendor1Terms: hasVendorData ? (vendorData.vendor1Terms || "") : "",
-            vendor1DeliveryDate: hasVendorData ? (vendorData.vendor1DeliveryDate || "") : "",
-            vendor1Attachment: hasVendorData ? (vendorData.vendor1Attachment || "") : "",
-
-            // Vendor 2
-            vendor2Name: hasVendorData ? (vendorData.vendor2Name || "") : "",
-            vendor2Rate: hasVendorData ? (vendorData.vendor2Rate || "") : "",
-            vendor2Terms: hasVendorData ? (vendorData.vendor2Terms || "") : "",
-            vendor2DeliveryDate: hasVendorData ? (vendorData.vendor2DeliveryDate || "") : "",
-            vendor2Attachment: hasVendorData ? (vendorData.vendor2Attachment || "") : "",
-
-            // Vendor 3
-            vendor3Name: hasVendorData ? (vendorData.vendor3Name || "") : "",
-            vendor3Rate: hasVendorData ? (vendorData.vendor3Rate || "") : "",
-            vendor3Terms: hasVendorData ? (vendorData.vendor3Terms || "") : "",
-            vendor3DeliveryDate: hasVendorData ? (vendorData.vendor3DeliveryDate || "") : "",
-            vendor3Attachment: hasVendorData ? (vendorData.vendor3Attachment || "") : "",
-            purchaser: row.purchaser || null
-          }
-        };
-      })
-      .filter((row: any) => {
-        if (row.status === "pending" && cancelledNos.has(row.data.indentNumber)) {
-          return false;
-        }
-        return true;
-      });
-
-    return NextResponse.json({ success: true, data: mappedData });
+    return NextResponse.json({
+      success: true,
+      data: (rows || []).map(mapRpcRow),
+      totalCount: tab === "pending" ? pendingCount : historyCount,
+      pendingCount,
+      historyCount,
+    });
   } catch (error: any) {
     console.error("Error fetching Stage 3 vendors:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });
@@ -229,7 +206,6 @@ export async function POST(request: NextRequest) {
 
       if (insertError) throw insertError;
 
-      update3VendorsRawCache = null;
       return NextResponse.json({ success: true });
     }
 
@@ -376,7 +352,6 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      update3VendorsRawCache = null;
       return NextResponse.json({ success: true });
     }
 

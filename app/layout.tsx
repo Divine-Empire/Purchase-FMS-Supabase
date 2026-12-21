@@ -4,6 +4,7 @@ import { Analytics } from '@vercel/analytics/next'
 import './globals.css'
 import { Providers } from "@/components/providers";
 import LayoutWrapper from "@/components/layout-wrapper";
+import { UpdateBanner } from "@/components/update-banner";
 import { Toaster } from 'sonner'
 
 const _geist = Geist({ subsets: ["latin"] });
@@ -34,6 +35,7 @@ export default function RootLayout({
           </LayoutWrapper>
           <Toaster position="bottom-right" />
         </Providers>
+        <UpdateBanner />
         <Analytics />
       </body>
     </html>

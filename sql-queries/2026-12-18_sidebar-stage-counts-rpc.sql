@@ -13,7 +13,8 @@ WITH visible_indents AS (
   )
 ),
 cancelled_broad AS (
-  SELECT DISTINCT "indentNo" FROM "pfms_order-cancellation"
+  -- IS NOT NULL: one NULL in a NOT IN list would zero every count below.
+  SELECT DISTINCT "indentNo" FROM "pfms_order-cancellation" WHERE "indentNo" IS NOT NULL
 ),
 cancelled_indent_wide AS (
   SELECT DISTINCT "indentNo" FROM "pfms_order-cancellation" WHERE "liftNo" IS NULL

@@ -1,40 +1,26 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { toast } from "sonner";
-import { Loader2, FileText, Search, ClipboardCheck, RefreshCw, ClipboardList, History } from "lucide-react";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { cn } from "@/lib/utils";
+import { Loader2, FileText, Search, RefreshCw, ClipboardList, History } from "lucide-react";
+import { parseSheetDate, cn, formatDateTimeDash } from "@/lib/utils";
+import { useAuth } from "@/lib/auth-context";
+import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Checkbox } from "@/components/ui/checkbox";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from "@/components/ui/dialog";
-import { parseSheetDate, getFmsTimestamp, formatDateTimeDash } from "@/lib/utils";
-import { useAuth } from "@/lib/auth-context";
-import { invalidateSidebarCounts } from "@/lib/sidebar-events";
-import { Calendar } from "@/components/ui/calendar";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { format } from "date-fns";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
+import { ColumnSelector } from "@/components/column-selector";
+import { useColumnVisibility } from "@/hooks/use-column-visibility";
+import { useDebounce } from "@/hooks/use-debounce";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import SubmitInvoicePending from "./submit-invoice-pending";
 import SubmitInvoiceHistory from "./submit-invoice-history";
-import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 
-const pendingColumns = [
+const PENDING_COLUMNS = [
   { key: "indentNumber", label: "Indent No." },
   { key: "plan9", label: "Planned" },
   { key: "liftNo", label: "Unit Tracking No." },
@@ -53,7 +39,7 @@ const pendingColumns = [
   { key: "tallyRemarks", label: "Tally Remarks" },
 ] as const;
 
-const historyColumns = [
+const HISTORY_COLUMNS = [
   { key: "indentNumber", label: "Indent No." },
   { key: "plan9", label: "Planned" },
   { key: "actual9", label: "Actual" },
@@ -76,690 +62,409 @@ const historyColumns = [
   { key: "invoiceSubmissionDate", label: "Submission Date" },
 ] as const;
 
-const HISTORY_DEFAULT_LIMIT = 100;
-const HISTORY_FILTERED_LIMIT = 200;
+const DATE_FIELDS = new Set(["plan9", "actual9", "invoiceDate", "invoiceSubmissionDate", "tallyDate"]);
+
+function safeValue(record: any, key: string): React.ReactNode {
+  const data = record?.data;
+  if (!data) return "-";
+
+  if (key === "billAttachment") {
+    let url = data.billAttachment;
+    if (!url || String(url).trim() === "" || url === "-") return "-";
+    url = String(url);
+    const idMatch = url.includes("drive.google.com/uc") && url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    if (idMatch) url = `https://drive.google.com/file/d/${idMatch[1]}/view`;
+    return (
+      <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs text-primary hover:underline">
+        <FileText className="w-3.5 h-3.5" />
+        View
+      </a>
+    );
+  }
+
+  if (key === "delay9") {
+    const pDate = parseSheetDate(data.plan9);
+    const aDate = parseSheetDate(data.actual9);
+    if (!pDate || !aDate) return "-";
+    const diffMs = aDate.getTime() - pDate.getTime();
+    if (diffMs <= 0) return <span className="text-emerald-700 font-semibold">0</span>;
+    const diffHours = diffMs / (1000 * 60 * 60);
+    const days = Math.floor(diffHours / 24);
+    const hours = Math.floor(diffHours % 24);
+    let str: string;
+    if (days > 0) str = hours > 0 ? `${days}d ${hours}h` : `${days} day${days > 1 ? "s" : ""}`;
+    else if (hours > 0) str = `${hours} hr${hours > 1 ? "s" : ""}`;
+    else str = `${Math.floor(diffMs / (1000 * 60))} mins`;
+    return <span className="text-amber-700 font-bold">{str}</span>;
+  }
+
+  const val = data[key];
+  if (val === undefined || val === null || String(val).trim() === "") return "-";
+  if (DATE_FIELDS.has(key)) return formatDateTimeDash(val);
+  return String(val);
+}
+
+// Local calendar date (en-CA = YYYY-MM-DD); toISOString would give the UTC date before 05:30 IST.
+const today = () => new Date().toLocaleDateString("en-CA");
 
 export default function SubmitInvoice() {
   const { role, records: recordsAccess } = useAuth();
-  const [pendingRaw, setPendingRaw] = useState<any[]>([]);
-  const [historyRecords, setHistoryRecords] = useState<any[]>([]);
-  const [historyCount, setHistoryCount] = useState(0);
-  const [historyTotalCount, setHistoryTotalCount] = useState(0);
-  const [historyPage, setHistoryPage] = useState(0);
-  const [isLoading, setIsLoading] = useState(false);
-  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [open, setOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
+
+  const [pendingRows, setPendingRows] = useState<any[]>([]);
+  const [historyRows, setHistoryRows] = useState<any[]>([]);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [historyCount, setHistoryCount] = useState(0);
+  const [pendingPage, setPendingPage] = useState(1);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [pendingPageSize, setPendingPageSize] = useState(25);
+  const [historyPageSize, setHistoryPageSize] = useState(25);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const [isLoading, setIsLoading] = useState(false);
+
   const [searchTerm, setSearchTerm] = useState("");
+  const debouncedSearch = useDebounce(searchTerm, 400);
   const warehouseOptions = useWarehouseOptions();
   const [locationFilter, setLocationFilter] = useState("All");
-  const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
+
+  const pendingColumnPanel = useColumnVisibility("pfms_submit_invoice_cols_pending", PENDING_COLUMNS);
+  const historyColumnPanel = useColumnVisibility("pfms_submit_invoice_cols_history", HISTORY_COLUMNS);
+  const columnPanel = activeTab === "pending" ? pendingColumnPanel : historyColumnPanel;
+  const visiblePendingColumns = useMemo(
+    () => PENDING_COLUMNS.filter((c) => pendingColumnPanel.visible[c.key] !== false),
+    [pendingColumnPanel.visible]
+  );
+  const visibleHistoryColumns = useMemo(
+    () => HISTORY_COLUMNS.filter((c) => historyColumnPanel.visible[c.key] !== false),
+    [historyColumnPanel.visible]
+  );
+
+  // Map keeps selected rows across page changes and filters.
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedMap, setSelectedMap] = useState<Map<string, any>>(new Map());
+
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [bulkError, setBulkError] = useState<string | null>(null);
+  const [formData, setFormData] = useState({ handoverBy: "", invoiceSubmissionDate: today() });
 
-  const [formData, setFormData] = useState({
-    handoverBy: "",
-    invoiceSubmissionDate: new Date(),
-  });
+  useEffect(() => {
+    setPendingPage(1);
+    setHistoryPage(1);
+  }, [debouncedSearch, locationFilter]);
 
-  const [selectedPendingColumns, setSelectedPendingColumns] = useState<string[]>(
-    pendingColumns.map((c) => c.key)
-  );
-
-  const [selectedHistoryColumns, setSelectedHistoryColumns] = useState<string[]>(
-    historyColumns.map((c) => c.key)
-  );
-
-  const fetchData = async () => {
+  useEffect(() => {
+    const page = activeTab === "pending" ? pendingPage : historyPage;
+    const pageSize = activeTab === "pending" ? pendingPageSize : historyPageSize;
+    const controller = new AbortController();
     setIsLoading(true);
-    try {
-      const params = new URLSearchParams({ view: "pending" });
-      if (role) params.set("role", role);
-      if (recordsAccess) params.set("records", recordsAccess);
-
-      const res = await fetch(`/api/submit-invoice?${params.toString()}`);
-      const json = await res.json();
-      if (json.success) {
-        setPendingRaw(json.pending || []);
+    const qs = new URLSearchParams({
+      tab: activeTab,
+      page: String(page),
+      pageSize: String(pageSize),
+      search: debouncedSearch,
+      location: locationFilter,
+      role: role || "",
+      records: recordsAccess || "",
+    });
+    fetch(`/api/submit-invoice?${qs}`, { signal: controller.signal })
+      .then((res) => res.json())
+      .then((json) => {
+        if (!json.success) {
+          toast.error(json.error || "Failed to load submissions");
+          return;
+        }
+        if (activeTab === "pending") setPendingRows(json.data || []);
+        else setHistoryRows(json.data || []);
+        setPendingCount(json.pendingCount || 0);
         setHistoryCount(json.historyCount || 0);
-      } else {
-        toast.error(json.error || "Failed to load submissions");
-      }
-    } catch (e) {
-      console.error("Fetch error:", e);
-      toast.error("Failed to load data");
+      })
+      .catch((e) => {
+        if (e.name !== "AbortError") {
+          console.error("Fetch error:", e);
+          toast.error("Failed to load data");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsLoading(false);
+      });
+    return () => controller.abort();
+  }, [activeTab, pendingPage, historyPage, pendingPageSize, historyPageSize, debouncedSearch, locationFilter, role, recordsAccess, refreshNonce]);
+
+  const toggleRecord = useCallback((record: any) => {
+    setSelectedIds((prev) => (prev.includes(record.id) ? prev.filter((id) => id !== record.id) : [...prev, record.id]));
+    setSelectedMap((prev) => {
+      const next = new Map(prev);
+      if (next.has(record.id)) next.delete(record.id);
+      else next.set(record.id, record);
+      return next;
+    });
+  }, []);
+
+  const toggleAllPage = useCallback(() => {
+    const allSelected = pendingRows.length > 0 && pendingRows.every((r) => selectedIds.includes(r.id));
+    if (allSelected) {
+      const drop = new Set(pendingRows.map((r) => r.id));
+      setSelectedIds((prev) => prev.filter((id) => !drop.has(id)));
+      setSelectedMap((prev) => {
+        const next = new Map(prev);
+        drop.forEach((id) => next.delete(id));
+        return next;
+      });
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...pendingRows.map((r) => r.id)])));
+      setSelectedMap((prev) => {
+        const next = new Map(prev);
+        pendingRows.forEach((r) => next.set(r.id, r));
+        return next;
+      });
     }
-    setIsLoading(false);
+  }, [pendingRows, selectedIds]);
+
+  const openModal = (records: any[]) => {
+    if (records.length === 0) return;
+    const firstInvoice = records[0].data.invoiceNumber;
+    setBulkError(
+      records.every((r) => r.data.invoiceNumber === firstInvoice)
+        ? null
+        : "Selected items have different Invoice Numbers. Cannot submit together."
+    );
+    setFormData({ handoverBy: "", invoiceSubmissionDate: today() });
+    setIsModalOpen(true);
   };
 
-  const fetchHistory = useCallback(async () => {
-    setIsHistoryLoading(true);
-    try {
-      const params = new URLSearchParams({
-        view: "history",
-        page: String(historyPage),
-      });
-      if (searchTerm) params.set("search", searchTerm);
-      if (role) params.set("role", role);
-      if (recordsAccess) params.set("records", recordsAccess);
+  const handleOpenModal = () => openModal(selectedIds.map((id) => selectedMap.get(id)).filter(Boolean));
 
-      const res = await fetch(`/api/submit-invoice?${params.toString()}`);
-      const json = await res.json();
-      if (json.success) {
-        setHistoryRecords(json.history || []);
-        setHistoryTotalCount(json.totalCount || 0);
-      } else {
-        toast.error(json.error || "Failed to load history");
-      }
-    } catch (e) {
-      console.error("History fetch error:", e);
-      toast.error("Failed to load history");
-    }
-    setIsHistoryLoading(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyPage, searchTerm, locationFilter, role, recordsAccess]);
+  // Row "Submit" replaces the selection with just that row.
+  const handleRowSubmit = (record: any) => {
+    setSelectedIds([record.id]);
+    setSelectedMap(new Map([[record.id, record]]));
+    openModal([record]);
+  };
 
-  useEffect(() => {
-    fetchData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const firstSelected = selectedIds.length > 0 ? selectedMap.get(selectedIds[0]) : null;
 
-  const historyLoadedRef = React.useRef(false);
-  useEffect(() => {
-    if (activeTab !== "history") return;
-    const debounceMs = historyLoadedRef.current ? 350 : 0;
-    const timer = setTimeout(() => {
-      historyLoadedRef.current = true;
-      fetchHistory();
-    }, debounceMs);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, historyPage, searchTerm, locationFilter]);
-
-  useEffect(() => {
-    setHistoryPage(0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchTerm, locationFilter]);
-
-  // Pending is a small, always-fully-loaded dataset (server already applies
-  // purchaser-visibility), so search/location filtering here stays client-side —
-  // History is server-paginated, so the location filter is applied to the
-  // fetched page of records below instead.
-  const pending = useMemo(
-    () =>
-      pendingRaw.filter((r) => {
-        if (locationFilter !== "All" && r.data.warehouse !== locationFilter)
-          return false;
-
-        const searchLower = searchTerm.toLowerCase();
-        return (
-          r.data.indentNumber?.toLowerCase().includes(searchLower) ||
-          r.data.itemName?.toLowerCase().includes(searchLower) ||
-          r.data.vendorName?.toLowerCase().includes(searchLower) ||
-          String(r.data.poNumber || "").toLowerCase().includes(searchLower) ||
-          String(r.data.invoiceNumber || "")
-            .toLowerCase()
-            .includes(searchLower)
-        );
-      }),
-    [pendingRaw, searchTerm, locationFilter]
-  );
-
-  const hasHistoryFilter = !!searchTerm || locationFilter !== "All";
-  const historyLimit = hasHistoryFilter ? HISTORY_FILTERED_LIMIT : HISTORY_DEFAULT_LIMIT;
-  const completed = useMemo(
-    () =>
-      locationFilter === "All"
-        ? historyRecords
-        : historyRecords.filter((r) => r.data?.warehouse === locationFilter),
-    [historyRecords, locationFilter]
-  );
-
-  const toggleRow = useCallback((id: string) => {
-    setSelectedRows((prev) => {
-      const newSet = new Set(prev);
-      if (newSet.has(id)) newSet.delete(id);
-      else newSet.add(id);
-      return newSet;
-    });
-  }, []);
-
-  const toggleAll = useCallback(() => {
-    setSelectedRows((prev) => {
-      const pendingIds = pending.map((r) => r.id);
-      const allSelected =
-        pendingIds.length > 0 && pendingIds.every((id) => prev.has(id));
-
-      const newSet = new Set(prev);
-      if (allSelected) {
-        pendingIds.forEach((id) => newSet.delete(id));
-      } else {
-        pendingIds.forEach((id) => newSet.add(id));
-      }
-      return newSet;
-    });
-  }, [pending]);
-
-  const handleOpenForm = useCallback((recordId?: string) => {
-    setBulkError(null);
-    let activeRows = selectedRows;
-    if (recordId) {
-      activeRows = new Set([recordId]);
-      setSelectedRows(activeRows);
-    } else if (selectedRows.size === 0) {
-      return;
-    }
-
-    const selectedRecords = pending.filter((r) => activeRows.has(r.id));
-    if (selectedRecords.length === 0) return;
-
-    if (activeRows.size > 1) {
-      const firstInvoice = selectedRecords[0].data.invoiceNumber || "";
-      if (
-        !selectedRecords.every(
-          (r) => (r.data.invoiceNumber || "") === firstInvoice
-        )
-      ) {
-        setBulkError(
-          "Selected items have different Invoice Numbers. Cannot submit together."
-        );
-      }
-    }
-
-    setFormData({
-      handoverBy: "",
-      invoiceSubmissionDate: new Date(),
-    });
-    setOpen(true);
-  }, [selectedRows, pending]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (selectedRows.size === 0 || bulkError) return;
+  const handleSubmit = async () => {
+    if (selectedIds.length === 0 || !formData.handoverBy || !formData.invoiceSubmissionDate || bulkError) return;
 
     setIsSubmitting(true);
     try {
-      const selectedRecords = pending.filter((r) => selectedRows.has(r.id));
-      if (selectedRecords.length === 0) return;
-
-      const records = selectedRecords.map(rec => ({
-        liftNo: rec.id,
+      const records = selectedIds.map((liftNo) => ({
+        liftNo,
         handoverBy: formData.handoverBy,
-        invoiceSubmissionDate: formData.invoiceSubmissionDate || new Date()
+        invoiceSubmissionDate: formData.invoiceSubmissionDate,
       }));
 
       const res = await fetch("/api/submit-invoice", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ records })
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ records }),
       });
-
       const json = await res.json();
       if (!res.ok || !json.success) {
         throw new Error(json.error || `Request failed with status ${res.status}`);
       }
 
       invalidateSidebarCounts();
-      toast.success(`${selectedRecords.length} invoice(s) submitted successfully!`);
-      setOpen(false);
-      setSelectedRows(new Set());
-      fetchData();
-    } catch (error: any) {
-      console.error(error);
-      toast.error(error.message || "Failed to submit");
+      toast.success(`${records.length} invoice(s) submitted successfully!`);
+      setIsModalOpen(false);
+      setSelectedIds([]);
+      setSelectedMap(new Map());
+      setRefreshNonce((n) => n + 1);
+    } catch (e: any) {
+      console.error(e);
+      toast.error(e.message || "Failed to submit");
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const formatDateDash = (dateStr: any) => formatDateTimeDash(dateStr);
-
-  const safeValue = useCallback((record: any, key: string) => {
-    try {
-      const data = record?.data;
-      if (!data) return "-";
-
-      if (key === "vendorName") return data.vendorName || "-";
-
-      if (key === "billAttachment") {
-        const url = data.billAttachment;
-        if (!url || url === "-" || url === "") return "-";
-
-        let displayUrl = String(url);
-        if (displayUrl.includes("drive.google.com/uc")) {
-          const idMatch = displayUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-          if (idMatch && idMatch[1]) {
-            displayUrl = `https://drive.google.com/file/d/${idMatch[1]}/view`;
-          }
-        }
-
-        return (
-          <a
-            href={displayUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center gap-1 text-xs text-blue-600 hover:underline justify-center"
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span className="truncate max-w-20">View</span>
-          </a>
-        );
-      }
-
-      if (key === "delay9" || key === "delay") {
-        const pDate = parseSheetDate(data.plan9 || data.planned9 || data.plannedDate);
-        const aDate = parseSheetDate(data.actual9 || data.actualDate);
-        if (!pDate || !aDate) return "-";
-        const diffMs = aDate.getTime() - pDate.getTime();
-        if (diffMs <= 0) return <span className="text-emerald-700 font-semibold">0</span>;
-        const diffHours = diffMs / (1000 * 60 * 60);
-        const days = Math.floor(diffHours / 24);
-        const hours = Math.floor(diffHours % 24);
-        let str = "";
-        if (days > 0) str = hours > 0 ? `${days}d ${hours}h` : `${days} day${days > 1 ? "s" : ""}`;
-        else if (hours > 0) str = `${hours} hr${hours > 1 ? "s" : ""}`;
-        else str = `${Math.floor(diffMs / (1000 * 60))} mins`;
-        return <span className="text-amber-700 font-bold">{str}</span>;
-      }
-
-      const val = data[key];
-      if (val === undefined || val === null || String(val).trim() === "")
-        return "-";
-
-      const lowKey = key.toLowerCase();
-      if (
-        lowKey.includes("date") ||
-        lowKey.includes("plan") ||
-        lowKey.includes("actual")
-      ) {
-        return formatDateDash(val);
-      }
-
-      return String(val);
-    } catch {
-      return "-";
-    }
-  }, []);
-
-  const isFormValid = formData.handoverBy;
-
   return (
-    <div className="p-4 md:p-6 min-h-screen bg-[#f8fafc]">
+    <div className="h-full flex flex-col p-2 sm:p-4 gap-2 bg-background overflow-hidden">
       <Tabs
         value={activeTab}
-        onValueChange={(v) => setActiveTab(v as any)}
-        className="w-full"
+        onValueChange={(v) => setActiveTab(v as "pending" | "history")}
+        className="w-full flex-1 flex flex-col min-h-0 gap-2"
       >
-        <div className="md:sticky md:top-0 z-30 bg-[#f8fafc] -mx-4 md:-mx-6 px-4 md:px-6 pt-2 pb-4 mb-4 border-b shadow-sm">
-          <div className="mb-4 md:mb-6 p-4 md:p-6 bg-white border rounded-lg shadow-sm">
-            <div className="flex items-start justify-between flex-wrap gap-4">
-              <div className="flex items-center gap-3">
-                <div className="bg-blue-50 p-2 rounded-lg text-blue-600">
-                  <ClipboardCheck className="w-7 h-7" />
-                </div>
-                <div>
-                  <h2 className="text-2xl font-bold text-slate-900">
-                    Stage: Submit Invoice
-                  </h2>
-                  <p className="text-sm text-slate-500">
-                    Track invoice submissions to accounts
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-4 flex-1 justify-end flex-wrap">
-                <div className="flex items-center gap-2">
-                  <Label className="text-sm font-medium text-slate-600 hidden md:inline-block">
-                    Columns:
-                  </Label>
-                  <Select value="" onValueChange={() => {}}>
-                    <SelectTrigger className="w-40 bg-white border-slate-200 h-9 text-slate-900">
-                      <SelectValue
-                        placeholder={`${
-                          activeTab === "pending"
-                            ? selectedPendingColumns.length
-                            : selectedHistoryColumns.length
-                        } selected`}
-                      />
-                    </SelectTrigger>
-                    <SelectContent className="w-56 max-h-96 overflow-y-auto">
-                      <div className="p-2">
-                        <div className="flex items-center space-x-2 mb-2 pb-2 border-b">
-                          <Checkbox
-                            id="select-all-columns"
-                            checked={
-                              activeTab === "pending"
-                                ? selectedPendingColumns.length ===
-                                  pendingColumns.length
-                                : selectedHistoryColumns.length ===
-                                  historyColumns.length
-                            }
-                            onCheckedChange={(checked) => {
-                              if (activeTab === "pending") {
-                                setSelectedPendingColumns(
-                                  checked ? pendingColumns.map((c) => c.key) : []
-                                );
-                              } else {
-                                setSelectedHistoryColumns(
-                                  checked ? historyColumns.map((c) => c.key) : []
-                                );
-                              }
-                            }}
-                          />
-                          <Label
-                            htmlFor="select-all-columns"
-                            className="text-sm font-semibold text-slate-900 cursor-pointer"
-                          >
-                            Select All
-                          </Label>
-                        </div>
-                        {(activeTab === "pending"
-                          ? pendingColumns
-                          : historyColumns
-                        ).map((col) => (
-                          <div
-                            key={col.key}
-                            className="flex items-center space-x-2 py-1.5 hover:bg-slate-50 px-1 rounded transition-colors"
-                          >
-                            <Checkbox
-                              id={`col-${col.key}`}
-                              checked={
-                                activeTab === "pending"
-                                  ? selectedPendingColumns.includes(col.key)
-                                  : selectedHistoryColumns.includes(col.key)
-                              }
-                              onCheckedChange={(checked) => {
-                                if (activeTab === "pending") {
-                                  setSelectedPendingColumns(
-                                    checked
-                                      ? [...selectedPendingColumns, col.key]
-                                      : selectedPendingColumns.filter(
-                                          (c) => c !== col.key
-                                        )
-                                  );
-                                } else {
-                                  setSelectedHistoryColumns(
-                                    checked
-                                      ? [...selectedHistoryColumns, col.key]
-                                      : selectedHistoryColumns.filter(
-                                          (c) => c !== col.key
-                                        )
-                                  );
-                                }
-                              }}
-                            />
-                            <Label
-                              htmlFor={`col-${col.key}`}
-                              className="text-sm cursor-pointer flex-1 text-slate-700"
-                            >
-                              {col.label}
-                            </Label>
-                          </div>
-                        ))}
-                      </div>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <Select
-                  value={locationFilter}
-                  onValueChange={setLocationFilter}
-                >
-                  <SelectTrigger className="w-[160px] bg-white border-slate-200 h-9 text-slate-900">
-                    <SelectValue placeholder="Location" />
-                  </SelectTrigger>
-                  <SelectContent className="bg-white">
-                    <SelectItem value="All">All Locations</SelectItem>
-                    {warehouseOptions.map((loc) => (
-                      <SelectItem key={loc} value={loc}>{loc}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-
-                <div className="relative flex-1 max-w-sm">
-                  <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-500" />
-                  <Input
-                    placeholder="Search records..."
-                    value={searchTerm}
-                    onChange={(e) => setSearchTerm(e.target.value)}
-                    className="pl-9 bg-white border-slate-200 h-9"
-                  />
-                </div>
-
-                <Button
-                  variant="outline"
-                  size="icon"
-                  onClick={() => {
-                    fetchData();
-                    if (activeTab === "history") fetchHistory();
-                  }}
-                  disabled={isLoading || isHistoryLoading}
-                  className="h-9 w-9 border-slate-200"
-                >
-                  <RefreshCw
-                    className={`w-4 h-4 ${
-                      isLoading || isHistoryLoading ? "animate-spin text-blue-600" : "text-slate-600"
-                    }`}
-                  />
-                </Button>
-
-                {selectedRows.size > 0 && activeTab === "pending" && (
-                  <Button
-                    onClick={() => handleOpenForm()}
-                    className="bg-blue-600 hover:bg-blue-700 text-white h-9 shadow-sm whitespace-nowrap"
-                  >
-                    Submit ({selectedRows.size})
-                  </Button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <TabsList className="bg-indigo-50/50 p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-indigo-100/50 w-[420px] shadow-2xs">
+        <div className="shrink-0 flex flex-wrap items-center gap-2">
+          <TabsList className="bg-muted p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-border w-full sm:w-auto shadow-2xs">
             <TabsTrigger
               value="pending"
-              className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
+              className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
             >
-              <ClipboardList className="w-5 h-5 opacity-80" />
-              <div className="flex flex-col items-start leading-none gap-1 text-left">
-                <span className="font-bold">Pending</span>
-                <span className="text-[10px] opacity-70 font-medium">Awaiting submission</span>
-              </div>
-              <Badge variant="secondary" className={cn(
-                "px-2.5 py-0.5 font-extrabold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                activeTab === "pending"
-                  ? "bg-white text-red-600 shadow-xs"
-                  : "bg-red-100 text-red-700"
-              )}>
-                {pending.length}
+              <ClipboardList className="w-5 h-5 opacity-80 shrink-0" />
+              <span className="font-bold">Pending</span>
+              <Badge
+                variant="secondary"
+                className={cn(
+                  "px-2.5 py-0.5 font-extrabold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
+                  activeTab === "pending" ? "bg-white text-red-600 shadow-xs" : "bg-red-100 text-red-700"
+                )}
+              >
+                {pendingCount}
               </Badge>
             </TabsTrigger>
             <TabsTrigger
               value="history"
-              className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
+              className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-slate-700"
             >
-              <History className="w-5 h-5 opacity-80" />
-              <div className="flex flex-col items-start leading-none gap-1 text-left">
-                <span className="font-bold">History</span>
-                <span className="text-[10px] opacity-70 font-medium">Completed invoices</span>
-              </div>
-              <Badge variant="secondary" className={cn(
-                "px-2.5 py-0.5 font-bold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                activeTab === "history"
-                  ? "bg-white text-emerald-600 shadow-xs"
-                  : "bg-green-100 text-green-800"
-              )}>
-                {historyLoadedRef.current ? historyTotalCount : historyCount}
+              <History className="w-5 h-5 opacity-80 shrink-0" />
+              <span className="font-bold">History</span>
+              <Badge
+                variant="secondary"
+                className={cn(
+                  "px-2.5 py-0.5 font-bold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
+                  activeTab === "history" ? "bg-white text-emerald-600 shadow-xs" : "bg-green-100 text-green-800"
+                )}
+              >
+                {historyCount}
               </Badge>
             </TabsTrigger>
           </TabsList>
+
+          <div className="relative w-full sm:flex-1 sm:min-w-[200px] sm:max-w-sm">
+            <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Input
+              placeholder="Search Indent, Unit No., Item, Vendor, PO, Invoice..."
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              className="h-9 pl-9 bg-card border-input focus:ring-ring focus:border-ring"
+            />
+          </div>
+
+          <Select value={locationFilter} onValueChange={setLocationFilter}>
+            <SelectTrigger className="h-9 w-[170px] bg-card border-input" aria-label="Location">
+              <SelectValue placeholder="All Locations" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="All">All Locations</SelectItem>
+              {warehouseOptions.map((loc) => (
+                <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <ColumnSelector
+            options={activeTab === "pending" ? PENDING_COLUMNS : HISTORY_COLUMNS}
+            visible={columnPanel.visible}
+            onToggle={columnPanel.toggle}
+            onSelectAll={columnPanel.showAll}
+            onHideAll={() => columnPanel.hideAll()}
+          />
+
+          <Button
+            variant="outline"
+            size="icon"
+            onClick={() => setRefreshNonce((n) => n + 1)}
+            disabled={isLoading}
+            className="h-9 w-9 border-input bg-card"
+            aria-label="Refresh"
+          >
+            {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+          </Button>
+
+          {activeTab === "pending" && selectedIds.length > 0 && (
+            <Button
+              onClick={handleOpenModal}
+              size="sm"
+              className="h-9 px-3 sm:ml-auto bg-sidebar-primary hover:bg-sidebar-primary/90 text-sidebar-primary-foreground font-medium"
+            >
+              Submit ({selectedIds.length})
+            </Button>
+          )}
         </div>
 
-        <TabsContent value="pending" className="mt-0 outline-none">
+        <TabsContent value="pending" className="mt-0 flex-1 flex flex-col min-h-0 outline-none">
           <SubmitInvoicePending
-            pending={pending}
-            selectedRows={selectedRows}
-            toggleRow={toggleRow}
-            toggleAll={toggleAll}
-            handleOpenForm={handleOpenForm}
-            selectedPendingColumns={selectedPendingColumns}
-            pendingColumns={pendingColumns}
+            pending={pendingRows}
+            selectedIds={selectedIds}
+            onToggleRecord={toggleRecord}
+            onToggleAll={toggleAllPage}
+            onRowSubmit={handleRowSubmit}
+            columns={visiblePendingColumns}
             safeValue={safeValue}
-            isLoading={isLoading}
+            page={pendingPage}
+            pageSize={pendingPageSize}
+            totalCount={pendingCount}
+            onPageChange={setPendingPage}
+            onPageSizeChange={(s) => { setPendingPageSize(s); setPendingPage(1); }}
+            loading={isLoading && activeTab === "pending"}
           />
         </TabsContent>
 
-        <TabsContent value="history" className="mt-0 outline-none">
+        <TabsContent value="history" className="mt-0 flex-1 flex flex-col min-h-0 outline-none">
           <SubmitInvoiceHistory
-            completed={completed}
-            selectedHistoryColumns={selectedHistoryColumns}
-            historyColumns={historyColumns}
+            completed={historyRows}
+            columns={visibleHistoryColumns}
             safeValue={safeValue}
-            isLoading={isHistoryLoading}
+            page={historyPage}
+            pageSize={historyPageSize}
+            totalCount={historyCount}
+            onPageChange={setHistoryPage}
+            onPageSizeChange={(s) => { setHistoryPageSize(s); setHistoryPage(1); }}
+            loading={isLoading && activeTab === "history"}
           />
-          {historyTotalCount > historyLimit && (
-            <div className="flex items-center justify-between mt-3 text-sm text-slate-600">
-              {hasHistoryFilter ? (
-                <>
-                  <span>
-                    Showing {historyPage * historyLimit + 1}-
-                    {Math.min((historyPage + 1) * historyLimit, historyTotalCount)} of {historyTotalCount}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={historyPage === 0 || isHistoryLoading}
-                      onClick={() => setHistoryPage((p) => Math.max(0, p - 1))}
-                    >
-                      Previous
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={(historyPage + 1) * historyLimit >= historyTotalCount || isHistoryLoading}
-                      onClick={() => setHistoryPage((p) => p + 1)}
-                    >
-                      Next
-                    </Button>
-                  </div>
-                </>
-              ) : (
-                <span>
-                  Showing first {historyLimit} of {historyTotalCount} — apply a search or warehouse filter to see more
-                </span>
-              )}
-            </div>
-          )}
         </TabsContent>
       </Tabs>
 
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto p-4 sm:p-6">
-          <DialogHeader>
-            <DialogTitle>Submit Invoice ({selectedRows.size} Selected)</DialogTitle>
+      <Dialog open={isModalOpen} onOpenChange={setIsModalOpen}>
+        <DialogContent className="w-[95vw] sm:max-w-md max-h-[92vh] flex flex-col p-4 sm:p-6">
+          <DialogHeader className="shrink-0">
+            <DialogTitle>Submit Invoice ({selectedIds.length} Selected)</DialogTitle>
           </DialogHeader>
-          {bulkError && (
-            <div className="bg-red-50 text-red-600 p-3 rounded-md text-sm mb-4 border border-red-200">
-              {bulkError}
-            </div>
-          )}
-          <div className="py-4 space-y-4">
-            <div className="grid grid-cols-2 gap-4 bg-gray-50 p-4 rounded-lg border border-gray-100 mb-6">
-              <div>
-                <Label className="text-xs font-semibold uppercase text-gray-500 mb-1 block">
-                  Invoice No.
-                </Label>
-                <p className="font-mono font-medium text-lg text-slate-900">
-                  {pending.find((r) => selectedRows.has(r.id))?.data
-                    .invoiceNumber || "-"}
-                </p>
+
+          <div className="flex-1 overflow-y-auto grid gap-4 py-2">
+            {bulkError && (
+              <div className="bg-red-50 text-red-600 p-3 rounded-md text-sm border border-red-200">{bulkError}</div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted/40 p-3">
+              <div className="min-w-0">
+                <Label className="text-xs text-muted-foreground">Invoice No.</Label>
+                <p className="font-mono font-medium text-foreground truncate">{firstSelected?.data.invoiceNumber || "-"}</p>
               </div>
-              <div>
-                <Label className="text-xs font-semibold uppercase text-gray-500 mb-1 block">
-                  Vendor
-                </Label>
-                <p className="font-medium text-lg text-gray-900">
-                  {pending.find((r) => selectedRows.has(r.id))?.data
-                    .vendorName || "-"}
-                </p>
+              <div className="min-w-0">
+                <Label className="text-xs text-muted-foreground">Vendor</Label>
+                <p className="font-medium text-foreground truncate">{firstSelected?.data.vendorName || "-"}</p>
               </div>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
-              <div className="space-y-2">
-                <Label className="font-medium text-gray-700">
-                  Hardcopy Submitted? *
-                </Label>
-                <Select
-                  value={formData.handoverBy}
-                  onValueChange={(v) => setFormData({ ...formData, handoverBy: v })}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder="Select status" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="Yes">Yes</SelectItem>
-                    <SelectItem value="No">No</SelectItem>
-                  </SelectContent>
-                </Select>
-                <p className="text-[10px] text-gray-500">
-                  Confirm physical docs handover to Accounts
-                </p>
-              </div>
-              <div className="space-y-2">
-                <Label className="font-medium text-gray-700">
-                  Submission Date *
-                </Label>
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <Button
-                      variant="outline"
-                      className="w-full text-left font-normal border-gray-300"
-                    >
-                      {formData.invoiceSubmissionDate
-                        ? format(formData.invoiceSubmissionDate, "PPP")
-                        : "Pick date"}
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent className="w-auto p-0" align="start">
-                    <Calendar
-                      mode="single"
-                      selected={formData.invoiceSubmissionDate}
-                      onSelect={(d) =>
-                        d &&
-                        setFormData({
-                          ...formData,
-                          invoiceSubmissionDate: d,
-                        })
-                      }
-                      initialFocus
-                    />
-                  </PopoverContent>
-                </Popover>
-              </div>
+
+            <div className="grid gap-2">
+              <Label>Hardcopy Submitted? *</Label>
+              <Select value={formData.handoverBy} onValueChange={(v) => setFormData({ ...formData, handoverBy: v })}>
+                <SelectTrigger>
+                  <SelectValue placeholder="Select status" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="Yes">Yes</SelectItem>
+                  <SelectItem value="No">No</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">Confirm physical docs handover to Accounts</p>
+            </div>
+
+            <div className="grid gap-2">
+              <Label>Submission Date *</Label>
+              <Input
+                type="date"
+                value={formData.invoiceSubmissionDate}
+                onChange={(e) => setFormData({ ...formData, invoiceSubmissionDate: e.target.value })}
+              />
             </div>
           </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setOpen(false)}
-              disabled={isSubmitting}
-            >
+
+          <DialogFooter className="shrink-0 flex-col-reverse sm:flex-row gap-2 pt-2">
+            <Button type="button" variant="outline" onClick={() => setIsModalOpen(false)} disabled={isSubmitting} className="w-full sm:w-auto">
               Cancel
             </Button>
             <Button
+              type="button"
               onClick={handleSubmit}
-              disabled={!isFormValid || isSubmitting || !!bulkError}
+              disabled={!formData.handoverBy || !formData.invoiceSubmissionDate || isSubmitting || !!bulkError}
+              className="w-full sm:w-auto"
             >
-              {isSubmitting ? (
-                <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Submitting...
-                </>
-              ) : (
-                "Submit"
-              )}
+              {isSubmitting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+              Submit
             </Button>
           </DialogFooter>
         </DialogContent>

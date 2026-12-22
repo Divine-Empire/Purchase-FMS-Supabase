@@ -292,6 +292,12 @@ export async function GET(request: Request) {
       return NextResponse.json({ success: true, data: { approvedByOptions } });
     }
 
+    // Lean accountant list for Receipt in Tally — replaces downloading the full ~2 MB payload.
+    if (section === "tally-entry-options") {
+      const accountsOptions = await fetchDropdownCategoryOptions("Accounts");
+      return NextResponse.json({ success: true, data: { accountsOptions } });
+    }
+
     // Lean vendor names + payment terms for Update 3 Vendors — avoids downloading the full
     // ~1.96 MB no-section payload (and its 5k+ lto_items catalog).
     if (section === "update-3-vendors-options") {

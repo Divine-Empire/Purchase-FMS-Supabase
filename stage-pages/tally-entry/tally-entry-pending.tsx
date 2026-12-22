@@ -2,132 +2,95 @@
 
 import React from "react";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Loader2 } from "lucide-react";
+import PaginatedTable from "@/components/paginated-table";
 import { cn } from "@/lib/utils";
 
 interface TallyEntryPendingProps {
   pending: any[];
-  selectedRows: Set<string>;
-  toggleRow: (id: string) => void;
-  toggleAll: () => void;
-  selectedPendingColumns: string[];
-  pendingColumns: readonly { readonly key: string; readonly label: string }[];
+  selectedIds: string[];
+  onToggleRecord: (record: any) => void;
+  onToggleAll: () => void;
+  columns: readonly { readonly key: string; readonly label: string }[];
   safeValue: (record: any, key: string) => React.ReactNode;
-  isLoading: boolean;
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (pageSize: number) => void;
+  loading?: boolean;
 }
 
 export default function TallyEntryPending({
   pending,
-  selectedRows,
-  toggleRow,
-  toggleAll,
-  selectedPendingColumns,
-  pendingColumns,
+  selectedIds,
+  onToggleRecord,
+  onToggleAll,
+  columns,
   safeValue,
-  isLoading,
+  page,
+  pageSize,
+  totalCount,
+  onPageChange,
+  onPageSizeChange,
+  loading,
 }: TallyEntryPendingProps) {
+  const selectedSet = new Set(selectedIds);
+  const allPageSelected = pending.length > 0 && pending.every((r) => selectedSet.has(r.id));
+  const somePageSelected = !allPageSelected && pending.some((r) => selectedSet.has(r.id));
+
   return (
-    <div className="border rounded-lg overflow-x-auto h-[70vh] relative shadow-sm overflow-y-auto">
-      <table className="w-full caption-bottom text-sm border-separate border-spacing-0 min-w-max">
-        <thead className="sticky top-0 z-30 bg-slate-900 shadow-xs border-none text-white text-center">
-          <tr className="hover:bg-transparent border-none bg-slate-900 text-white">
-            <th className="sticky left-0 z-40 bg-slate-900 w-12 border-b border-slate-800 text-center px-4 py-3 font-bold text-white uppercase text-[11px] tracking-wider">
-              <Checkbox
-                checked={
-                  selectedRows.size === pending.length &&
-                  pending.length > 0
-                }
-                onCheckedChange={toggleAll}
-                className="translate-y-[2px]"
-              />
+    <PaginatedTable
+      items={pending}
+      getRowKey={(rec: any) => rec.id}
+      recordLabel="records"
+      pageSizeOptions={[25, 50, 100]}
+      fillHeight
+      server={{ page, pageSize, totalCount, onPageChange, onPageSizeChange, loading }}
+      renderHeader={() => (
+        <tr className="hover:bg-transparent border-none bg-accent text-accent-foreground">
+          <th className="sticky left-0 z-40 bg-accent w-[46px] border-b border-border px-3 py-3 text-center">
+            <Checkbox
+              checked={allPageSelected ? true : somePageSelected ? "indeterminate" : false}
+              onCheckedChange={onToggleAll}
+              aria-label="Select all records on this page"
+            />
+          </th>
+          {columns.map((c) => (
+            <th
+              key={c.key}
+              className="bg-accent border-b border-border text-center px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider"
+            >
+              {c.label}
             </th>
-            {pendingColumns
-              .filter((c) => selectedPendingColumns.includes(c.key))
-              .map((col) => (
-                <th
-                  key={col.key}
-                  className="bg-slate-900 border-b border-slate-800 text-center px-4 py-3 font-bold text-white whitespace-nowrap uppercase text-[11px] tracking-wider"
-                >
-                  {col.label}
-                </th>
-              ))}
+          ))}
+        </tr>
+      )}
+      renderRow={(rec: any) => {
+        const isSelected = selectedSet.has(rec.id);
+        return (
+          <tr className={cn("odd:bg-card even:bg-muted/30 hover:bg-accent/30 transition-colors", isSelected && "bg-indigo-50/40")}>
+            <td
+              className={cn(
+                "sticky left-0 z-20 border-b border-border px-3 py-2 text-center",
+                isSelected ? "bg-indigo-50" : "bg-card"
+              )}
+            >
+              <Checkbox checked={isSelected} onCheckedChange={() => onToggleRecord(rec)} aria-label={`Select ${rec.id}`} />
+            </td>
+            {columns.map((col) => (
+              <td
+                key={col.key}
+                className={cn(
+                  "border-b border-border px-4 py-2 text-center text-foreground whitespace-nowrap",
+                  (col.key === "indentNumber" || col.key === "poNumber" || col.key === "receiptLiftNumber") && "font-mono"
+                )}
+              >
+                {safeValue(rec, col.key)}
+              </td>
+            ))}
           </tr>
-        </thead>
-        <tbody className="bg-white">
-          {isLoading ? (
-            <tr>
-              <td
-                colSpan={
-                  pendingColumns.filter((c) =>
-                    selectedPendingColumns.includes(c.key)
-                  ).length + 1
-                }
-                className="h-48 text-center"
-              >
-                <div className="flex flex-col items-center justify-center gap-2">
-                  <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
-                  <span className="text-slate-500 font-medium">
-                    Loading records...
-                  </span>
-                </div>
-              </td>
-            </tr>
-          ) : pending.length === 0 ? (
-            <tr>
-              <td
-                colSpan={
-                  pendingColumns.filter((c) =>
-                    selectedPendingColumns.includes(c.key)
-                  ).length + 1
-                }
-                className="h-32 text-center text-gray-500"
-              >
-                No pending Tally entries
-              </td>
-            </tr>
-          ) : (
-            pending.map((record: any) => {
-              const isChecked = selectedRows.has(record.id);
-              return (
-                <tr
-                  key={record.id}
-                  className={cn(
-                    "group transition-colors border-b border-indigo-50/80 last:border-0",
-                    isChecked
-                      ? "bg-indigo-50/40 text-indigo-950 font-medium"
-                      : "odd:bg-white even:bg-indigo-50/10 hover:bg-indigo-50/20 text-slate-700"
-                  )}
-                >
-                  <td
-                    className={cn(
-                      "sticky left-0 z-20 border-b text-center px-4 py-2 transition-colors",
-                      isChecked
-                        ? "bg-indigo-50/40 group-hover:bg-indigo-100/30"
-                        : "bg-white group-hover:bg-indigo-50/10"
-                    )}
-                  >
-                    <Checkbox
-                      checked={isChecked}
-                      onCheckedChange={() => toggleRow(record.id)}
-                      className="translate-y-[2px]"
-                    />
-                  </td>
-                  {pendingColumns
-                    .filter((c) => selectedPendingColumns.includes(c.key))
-                    .map((col) => (
-                      <td
-                        key={col.key}
-                        className="border-b border-slate-100 px-4 py-2 text-center text-slate-700 whitespace-nowrap"
-                      >
-                        {safeValue(record, col.key)}
-                      </td>
-                    ))}
-                </tr>
-              );
-            })
-          )}
-        </tbody>
-      </table>
-    </div>
+        );
+      }}
+    />
   );
 }

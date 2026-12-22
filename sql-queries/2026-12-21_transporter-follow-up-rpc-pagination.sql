@@ -52,14 +52,14 @@ LANGUAGE sql STABLE AS $$
       AND (p_location IS NULL OR p_location = 'All' OR g."warehouseLocation" = p_location)
       AND (
         p_search IS NULL OR p_search = '' OR
-        g."indentNo" ILIKE '%' || p_search || '%' OR
-        g."itemName" ILIKE '%' || p_search || '%' OR
-        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(l."transporterName", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(t."liftNo", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(l."lrNo", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(l."biltyCopy", '') ILIKE '%' || p_search || '%'
+        g."indentNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        g."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(l."transporterName", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(t."liftNo", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(l."lrNo", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(l."biltyCopy", '') ILIKE '%' || p_search || '%' ESCAPE '\'
       )
   )
   SELECT
@@ -170,14 +170,14 @@ LANGUAGE sql STABLE AS $$
     AND (p_location IS NULL OR p_location = 'All' OR b."warehouseLocation" = p_location)
     AND (
       p_search IS NULL OR p_search = '' OR
-      b."indentNumber" ILIKE '%' || p_search || '%' OR
-      b."itemName" ILIKE '%' || p_search || '%' OR
-      b."vendorName" ILIKE '%' || p_search || '%' OR
-      b."transporterName" ILIKE '%' || p_search || '%' OR
-      b."poNumber" ILIKE '%' || p_search || '%' OR
-      b."liftNo" ILIKE '%' || p_search || '%' OR
-      b."lrNo" ILIKE '%' || p_search || '%' OR
-      b."lrCopy" ILIKE '%' || p_search || '%'
+      b."indentNumber" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."vendorName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."transporterName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."poNumber" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."liftNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."lrNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."lrCopy" ILIKE '%' || p_search || '%' ESCAPE '\'
     )
   ORDER BY
     CASE WHEN p_sort_desc THEN b.indent_num_sort END DESC NULLS LAST,

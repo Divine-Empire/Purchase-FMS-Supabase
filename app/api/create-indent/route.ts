@@ -92,6 +92,10 @@ async function findUnregisteredItems(items: { itemName: string; category: string
 // so the tab badge counts and the actual paginated rows can never disagree. See
 // sql-queries/2026-12-20_create-indent-view-to-rpc.sql for the function definitions and
 // sql-queries/STAGE_UI_PERFORMANCE_PATTERN.md for the pattern this follows (Serial Generation).
+function escapeLike(value: string) {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
 function feedFilterParams(params: URLSearchParams) {
   const search = (params.get("search") || "").trim();
   const location = params.get("location") || "All";
@@ -102,7 +106,7 @@ function feedFilterParams(params: URLSearchParams) {
     p_role: role,
     p_access: role.toUpperCase() === "ADMIN" ? "ALL" : access,
     p_location: location,
-    p_search: search || null,
+    p_search: search ? escapeLike(search) : null,
   };
 }
 

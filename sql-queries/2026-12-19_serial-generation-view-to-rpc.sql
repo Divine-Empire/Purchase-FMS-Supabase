@@ -81,7 +81,7 @@ LANGUAGE sql STABLE AS $$
          b.first_serial_timestamp, b.status, b.indent_num_sort, b."receiptWarrantyExpiry", b."productExpiryDate"
   FROM base b
   WHERE b.status = p_tab
-    AND (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR b.purchaser ILIKE p_access)
+    AND (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR UPPER(TRIM(COALESCE(b.purchaser, ''))) = UPPER(TRIM(COALESCE(p_access, ''))))
     AND (p_location IS NULL OR p_location = 'All' OR b."warehouseLocation" = p_location)
     AND (
       p_search IS NULL OR p_search = '' OR
@@ -131,7 +131,7 @@ LANGUAGE sql STABLE AS $$
   ),
   filtered AS (
     SELECT * FROM base b
-    WHERE (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR b.purchaser ILIKE p_access)
+    WHERE (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR UPPER(TRIM(COALESCE(b.purchaser, ''))) = UPPER(TRIM(COALESCE(p_access, ''))))
       AND (p_location IS NULL OR p_location = 'All' OR b."warehouseLocation" = p_location)
       AND (
         p_search IS NULL OR p_search = '' OR

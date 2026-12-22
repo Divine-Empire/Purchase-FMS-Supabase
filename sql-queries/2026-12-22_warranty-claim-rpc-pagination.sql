@@ -59,7 +59,8 @@ LANGUAGE sql STABLE AS $$
   ),
   claims_filtered AS (
     SELECT LOWER(COALESCE(wc.status, '')) AS st,
-           COALESCE(NULLIF(wc."invoiceNo", ''), i."indentNo") AS eff_indent
+           COALESCE(NULLIF(wc."invoiceNo", ''), i."indentNo") AS eff_indent,
+           i."indentNo" AS raw_indent
     FROM "pfms_warranty-claim" wc
     JOIN "pfms_serial-number" sn ON sn."serialNo" = wc."serialNo"
     JOIN pfms_lift l ON l."liftNo" = sn."liftNo"
@@ -78,7 +79,7 @@ LANGUAGE sql STABLE AS $$
   )
   SELECT
     (SELECT COUNT(*) FROM pending_filtered) AS pending_count,
-    (SELECT COUNT(*) FROM claims_filtered WHERE st = 'pending' AND eff_indent NOT IN (SELECT "indentNo" FROM cancelled)) AS closure_pending_count,
+    (SELECT COUNT(*) FROM claims_filtered WHERE st = 'pending' AND raw_indent NOT IN (SELECT "indentNo" FROM cancelled)) AS closure_pending_count,
     (SELECT COUNT(*) FROM claims_filtered WHERE st = 'closure') AS history_count;
 $$;
 
@@ -266,7 +267,7 @@ LANGUAGE sql STABLE AS $$
     LEFT JOIN neg_latest n ON n."indentNo" = i."indentNo"
     LEFT JOIN mr_latest m ON m."liftNo" = l."liftNo"
     WHERE LOWER(COALESCE(wc.status, '')) = LOWER(p_status)
-      AND (LOWER(p_status) <> 'pending' OR COALESCE(NULLIF(wc."invoiceNo", ''), i."indentNo", '') NOT IN (SELECT "indentNo" FROM cancelled))
+      AND (LOWER(p_status) <> 'pending' OR COALESCE(i."indentNo", '') NOT IN (SELECT "indentNo" FROM cancelled))
       AND (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR UPPER(TRIM(COALESCE(i.purchaser, ''))) = UPPER(TRIM(COALESCE(p_access, ''))))
       AND (p_location IS NULL OR p_location = 'All' OR i."warehouseLocation" = p_location)
       AND (

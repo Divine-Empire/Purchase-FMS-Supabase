@@ -68,10 +68,10 @@ LANGUAGE sql STABLE AS $$
       AND (p_location IS NULL OR p_location = 'All' OR g."warehouseLocation" = p_location)
       AND (
         p_search IS NULL OR p_search = '' OR
-        g."indentNo" ILIKE '%' || p_search || '%' OR
-        g."itemName" ILIKE '%' || p_search || '%' OR
-        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%'
+        g."indentNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        g."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%' ESCAPE '\'
       )
   ),
   history_filtered AS (
@@ -85,11 +85,11 @@ LANGUAGE sql STABLE AS $$
       AND (p_location IS NULL OR p_location = 'All' OR g."warehouseLocation" = p_location)
       AND (
         p_search IS NULL OR p_search = '' OR
-        l."indentNo" ILIKE '%' || p_search || '%' OR
-        g."itemName" ILIKE '%' || p_search || '%' OR
-        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(l."liftNo", '') ILIKE '%' || p_search || '%'
+        l."indentNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        g."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(l."liftNo", '') ILIKE '%' || p_search || '%' ESCAPE '\'
       )
   )
   SELECT
@@ -213,10 +213,10 @@ LANGUAGE sql STABLE AS $$
       AND (p_location IS NULL OR p_location = 'All' OR g."warehouseLocation" = p_location)
       AND (
         p_search IS NULL OR p_search = '' OR
-        g."indentNo" ILIKE '%' || p_search || '%' OR
-        g."itemName" ILIKE '%' || p_search || '%' OR
-        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%'
+        g."indentNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        g."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%' ESCAPE '\'
       )
   )
   SELECT
@@ -375,11 +375,11 @@ LANGUAGE sql STABLE AS $$
     AND (p_location IS NULL OR p_location = 'All' OR g."warehouseLocation" = p_location)
     AND (
       p_search IS NULL OR p_search = '' OR
-      l."indentNo" ILIKE '%' || p_search || '%' OR
-      g."itemName" ILIKE '%' || p_search || '%' OR
-      COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' OR
-      COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%' OR
-      COALESCE(l."liftNo", '') ILIKE '%' || p_search || '%'
+      l."indentNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      g."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      COALESCE(l."liftNo", '') ILIKE '%' || p_search || '%' ESCAPE '\'
     )
   ORDER BY
     CASE WHEN p_sort_desc THEN l."timestamp" END DESC NULLS LAST,

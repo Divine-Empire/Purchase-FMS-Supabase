@@ -145,7 +145,7 @@ LANGUAGE sql STABLE AS $$
   base AS (
     SELECT
       (g."indentNo" || '-' || g.id::text) AS id,
-      g.id AS db_id,
+      u.id AS db_id,
       CASE WHEN u.id IS NOT NULL THEN 'completed' ELSE 'pending' END AS status,
       a."timestamp" AS "createdAt",
       g."indentNo" AS "indentNumber",

@@ -82,9 +82,9 @@ LANGUAGE sql STABLE AS $$
     AND (p_tab <> 'completed' OR p_status IS NULL OR p_status = 'all' OR LOWER(b.status) = p_status)
     AND (
       p_search IS NULL OR p_search = '' OR
-      b."indentNo" ILIKE '%' || p_search || '%' OR
-      b."itemName" ILIKE '%' || p_search || '%' OR
-      b.quantity::text ILIKE '%' || p_search || '%'
+      b."indentNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b.quantity::text ILIKE '%' || p_search || '%' ESCAPE '\'
     )
   ORDER BY
     CASE WHEN p_sort_desc THEN b.indent_num_sort END DESC NULLS LAST,
@@ -126,9 +126,9 @@ LANGUAGE sql STABLE AS $$
       AND (p_location IS NULL OR p_location = 'All' OR b."warehouseLocation" = p_location)
       AND (
         p_search IS NULL OR p_search = '' OR
-        b."indentNo" ILIKE '%' || p_search || '%' OR
-        b."itemName" ILIKE '%' || p_search || '%' OR
-        b.quantity::text ILIKE '%' || p_search || '%'
+        b."indentNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        b."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        b.quantity::text ILIKE '%' || p_search || '%' ESCAPE '\'
       )
   )
   SELECT

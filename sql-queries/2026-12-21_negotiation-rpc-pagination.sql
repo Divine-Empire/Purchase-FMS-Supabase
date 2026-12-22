@@ -41,17 +41,17 @@ LANGUAGE sql STABLE AS $$
     LEFT JOIN neg_latest n ON n."indentNo" = g."indentNo"
     LEFT JOIN po_latest p ON p."indentNo" = g."indentNo"
     WHERE NOT (n.id IS NULL AND g."indentNo" IN (SELECT "indentNo" FROM cancelled))
-      AND (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR g.purchaser ILIKE p_access)
+      AND (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR UPPER(TRIM(COALESCE(g.purchaser, ''))) = UPPER(TRIM(COALESCE(p_access, ''))))
       AND (p_location IS NULL OR p_location = 'All' OR g."warehouseLocation" = p_location)
       AND (
         p_search IS NULL OR p_search = '' OR
-        g."indentNo" ILIKE '%' || p_search || '%' OR
-        g."itemName" ILIKE '%' || p_search || '%' OR
-        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(u."vendor1Name", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(u."vendor2Name", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(u."vendor3Name", '') ILIKE '%' || p_search || '%' OR
-        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%'
+        g."indentNo" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        g."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(n."selectedVendorName", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(u."vendor1Name", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(u."vendor2Name", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(u."vendor3Name", '') ILIKE '%' || p_search || '%' ESCAPE '\' OR
+        COALESCE(p."poNumber", '') ILIKE '%' || p_search || '%' ESCAPE '\'
       )
   )
   SELECT
@@ -201,17 +201,17 @@ LANGUAGE sql STABLE AS $$
     b.purchaser, b."warehouseLocation", b.indent_num_sort
   FROM base b
   WHERE b.status = p_tab
-    AND (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR b.purchaser ILIKE p_access)
+    AND (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR UPPER(TRIM(COALESCE(b.purchaser, ''))) = UPPER(TRIM(COALESCE(p_access, ''))))
     AND (p_location IS NULL OR p_location = 'All' OR b."warehouseLocation" = p_location)
     AND (
       p_search IS NULL OR p_search = '' OR
-      b."indentNumber" ILIKE '%' || p_search || '%' OR
-      b."itemName" ILIKE '%' || p_search || '%' OR
-      b."selectedVendorName" ILIKE '%' || p_search || '%' OR
-      b."vendor1Name" ILIKE '%' || p_search || '%' OR
-      b."vendor2Name" ILIKE '%' || p_search || '%' OR
-      b."vendor3Name" ILIKE '%' || p_search || '%' OR
-      b.po_number ILIKE '%' || p_search || '%'
+      b."indentNumber" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."itemName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."selectedVendorName" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."vendor1Name" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."vendor2Name" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b."vendor3Name" ILIKE '%' || p_search || '%' ESCAPE '\' OR
+      b.po_number ILIKE '%' || p_search || '%' ESCAPE '\'
     )
   ORDER BY
     CASE WHEN p_sort_desc THEN b.indent_num_sort END DESC NULLS LAST,

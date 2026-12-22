@@ -16,7 +16,12 @@ LANGUAGE sql STABLE AS $$
   WITH cancelled_indents AS (
     SELECT DISTINCT "indentNo"
     FROM "pfms_order-cancellation"
-    WHERE "indentNo" IS NOT NULL
+    WHERE "indentNo" IS NOT NULL AND ("liftNo" IS NULL OR "liftNo" = '')
+  ),
+  cancelled_lifts AS (
+    SELECT DISTINCT "liftNo"
+    FROM "pfms_order-cancellation"
+    WHERE "liftNo" IS NOT NULL AND "liftNo" <> ''
   ),
   tfu_latest AS (
     SELECT DISTINCT ON ("liftNo") "liftNo", status
@@ -43,6 +48,7 @@ LANGUAGE sql STABLE AS $$
       g.purchaser,
       g."warehouseLocation",
       g."indentNo",
+      l."liftNo",
       g."itemName",
       COALESCE(n."selectedVendorName", '-') AS vendor_name,
       COALESCE(p."poNumber", '-') AS po_number,
@@ -63,7 +69,13 @@ LANGUAGE sql STABLE AS $$
   filtered AS (
     SELECT * FROM base b
     WHERE b.status IS NOT NULL
-      AND NOT (b.status = 'pending' AND b."indentNo" IN (SELECT "indentNo" FROM cancelled_indents))
+      AND NOT (
+        b.status = 'pending'
+        AND (
+          b."indentNo" IN (SELECT "indentNo" FROM cancelled_indents)
+          OR b."liftNo" IN (SELECT "liftNo" FROM cancelled_lifts)
+        )
+      )
       AND (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR b.purchaser ILIKE p_access)
       AND (p_location IS NULL OR p_location = 'All' OR b."warehouseLocation" = p_location)
       AND (
@@ -144,7 +156,12 @@ LANGUAGE sql STABLE AS $$
   WITH cancelled_indents AS (
     SELECT DISTINCT "indentNo"
     FROM "pfms_order-cancellation"
-    WHERE "indentNo" IS NOT NULL
+    WHERE "indentNo" IS NOT NULL AND ("liftNo" IS NULL OR "liftNo" = '')
+  ),
+  cancelled_lifts AS (
+    SELECT DISTINCT "liftNo"
+    FROM "pfms_order-cancellation"
+    WHERE "liftNo" IS NOT NULL AND "liftNo" <> ''
   ),
   tfu_latest AS (
     SELECT DISTINCT ON ("liftNo") "liftNo", status
@@ -234,7 +251,13 @@ LANGUAGE sql STABLE AS $$
   )
   SELECT * FROM base b
   WHERE b.status = p_tab
-    AND NOT (b.status = 'pending' AND b."indentNumber" IN (SELECT "indentNo" FROM cancelled_indents))
+    AND NOT (
+      b.status = 'pending'
+      AND (
+        b."indentNumber" IN (SELECT "indentNo" FROM cancelled_indents)
+        OR b."liftNo" IN (SELECT "liftNo" FROM cancelled_lifts)
+      )
+    )
     AND (UPPER(COALESCE(p_role, '')) = 'ADMIN' OR UPPER(COALESCE(p_access, 'ALL')) = 'ALL' OR b.purchaser ILIKE p_access)
     AND (p_location IS NULL OR p_location = 'All' OR b.warehouse = p_location)
     AND (

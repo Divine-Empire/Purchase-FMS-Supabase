@@ -60,10 +60,15 @@ po_entry AS (
     AND EXISTS (SELECT 1 FROM pfms_negotiation n WHERE n."indentNo" = vi."indentNo")
     AND NOT EXISTS (SELECT 1 FROM "pfms_po-entry" p WHERE p."indentNo" = vi."indentNo")
 ),
+po_latest_fuv AS (
+  SELECT DISTINCT ON ("indentNo") "indentNo", "poNumber"
+  FROM "pfms_po-entry"
+  ORDER BY "indentNo", "timestamp" DESC NULLS LAST
+),
 follow_up_vendor AS (
   SELECT COUNT(DISTINCT COALESCE(NULLIF(TRIM(p."poNumber"), ''), '__NO_PO__')) AS c
   FROM visible_indents vi
-  JOIN "pfms_po-entry" p ON p."indentNo" = vi."indentNo"
+  JOIN po_latest_fuv p ON p."indentNo" = vi."indentNo"
   WHERE vi."indentNo" NOT IN (SELECT "indentNo" FROM cancelled_indent_wide)
     AND EXISTS (SELECT 1 FROM pfms_negotiation n WHERE n."indentNo" = vi."indentNo")
     AND COALESCE((SELECT a."approvedQty" FROM "pfms_indent-approval" a WHERE a."indentNo" = vi."indentNo"), vi.quantity, 0)

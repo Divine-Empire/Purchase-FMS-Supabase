@@ -3,6 +3,10 @@ import { supabase } from "@/utils/supabase/server";
 import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
 
+function escapeLike(value: string) {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
 // Shared filter params for counts + both tab RPCs so badges and rows always agree.
 // See sql-queries/2026-12-21_follow-up-vendor-rpc-pagination.sql.
 function feedFilterParams(params: URLSearchParams) {
@@ -15,7 +19,7 @@ function feedFilterParams(params: URLSearchParams) {
     p_role: role,
     p_access: role.toUpperCase() === "ADMIN" ? "ALL" : access,
     p_location: location,
-    p_search: search || null,
+    p_search: search ? escapeLike(search) : null,
   };
 }
 

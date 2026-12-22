@@ -264,6 +264,29 @@ export async function GET(request: Request) {
       });
     }
 
+    // Lean QC option lists for Material Testing (~0.5 kB) — replaces downloading ~1.96 MB.
+    if (section === "material-testing-options") {
+      const rows = await fetchAllRows("pfms_dropdown", "category, value", supabase, (q) =>
+        q.in("category", ["Engineers", "QC-Checklist", "Reject Type (QC)"])
+      );
+      const byCat: Record<string, string[]> = {};
+      for (const r of rows as any[]) {
+        const cat = r.category?.trim();
+        const val = r.value?.trim();
+        if (!cat || !val) continue;
+        if (!byCat[cat]) byCat[cat] = [];
+        if (!byCat[cat].includes(val)) byCat[cat].push(val);
+      }
+      return NextResponse.json({
+        success: true,
+        data: {
+          engineersOptions: byCat["Engineers"] || [],
+          qcChecklistOptions: byCat["QC-Checklist"] || [],
+          rejectTypeQcOptions: byCat["Reject Type (QC)"] || [],
+        },
+      });
+    }
+
     // Lean approver list for Vendor Negotiation (~150 B) — replaces downloading ~1.96 MB.
     if (section === "negotiation-options") {
       const approvedByOptions = await fetchDropdownCategoryOptions("Approved By");

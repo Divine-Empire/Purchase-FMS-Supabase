@@ -2,83 +2,90 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/utils/supabase/server";
 import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
-import { canViewPurchaserRecord, sortByIndentNumber } from "@/lib/utils";
+import { canViewPurchaserRecord } from "@/lib/utils";
 import { callOtp } from "@/lib/otp-link";
 
-// Short-lived in-memory cache for this stage's raw fetch (indents + cancellations) —
-// same pattern as app/api/dashboard/route.ts. 45s TTL means bursts of GETs within that
-// window (same warm instance) reuse the already-fetched data instead of re-querying
-// Supabase. Cleared on a successful write below so a user's own change is reflected
-// immediately on their next load, instead of waiting out the TTL.
-const PO_ENTRY_CACHE_TTL_MS = 45_000;
-let poEntryRawCache: { indents: any[]; cancelledNos: Set<string>; expiresAt: number } | null = null;
-
-async function fetchRawPoEntryData() {
-  // Fetch parent indents with inner join on negotiation to ensure Stage 4 completed.
-  // Paginated in 1000-row pages — pfms_negotiation already exceeds PostgREST's default
-  // 1000-row cap, so an unpaginated select here was silently dropping the oldest
-  // indents (same bypass pattern as app/api/dashboard/route.ts).
-  const indents: any[] = [];
-  {
-    let page = 0;
-    const pageSize = 1000;
-    let hasMore = true;
-    while (hasMore) {
-      const { data: pageIndents, error } = await supabase
-        .from("pfms_indent_generation")
-        .select(`
-          *,
-          approval:pfms_indent-approval (
-            approvedQty
-          ),
-          update3Vendors:pfms_update-3-vendors (
-            vendor1Name, vendor1Rate, vendor1Terms, vendor1DeliveryDate, vendor1Attachment,
-            vendor2Name, vendor2Rate, vendor2Terms, vendor2DeliveryDate, vendor2Attachment,
-            vendor3Name, vendor3Rate, vendor3Terms, vendor3DeliveryDate, vendor3Attachment
-          ),
-          negotiation:pfms_negotiation!inner(*),
-          poEntry:pfms_po-entry(*)
-        `)
-        .order("timestamp", { ascending: false })
-        .range(page * pageSize, (page + 1) * pageSize - 1);
-
-      if (error) throw error;
-      if (!pageIndents || pageIndents.length === 0) {
-        hasMore = false;
-      } else {
-        indents.push(...pageIndents);
-        hasMore = pageIndents.length === pageSize;
-        page++;
-      }
-    }
-  }
-
-  // Fetch cancellations
-  const { data: cancelledList } = await supabase
-    .from("pfms_order-cancellation")
-    .select("indentNo");
-  const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-  return { indents, cancelledNos };
+function escapeLike(value: string) {
+  return value.replace(/[\\%_]/g, "\\$&");
 }
 
-// Same lazy-history pattern used across other stages: `view=pending` (default) only
-// builds Pending + a cheap `historyCount`; `view=history` is only requested once the
-// user opens that tab, and returns at most `limit` (100 default, 200 once searched)
-// rows, filtered/sorted server-side. `poTotals` (per-PO grand total, shown in the
-// History table's "Total Amount" column) is aggregated across ALL completed records —
-// not just the returned page — so it stays correct regardless of pagination.
+function mapRpcRow(r: any) {
+  const hasPOEntry = r.status === "completed";
+  return {
+    id: r.id,
+    dbId: r.db_id,
+    rowIndex: null,
+    stage: 5,
+    status: r.status,
+    createdAt: r.createdAt,
+    history: hasPOEntry ? [{ stage: 5, date: r.actual4 || r.createdAt, data: {} }] : [],
+    data: {
+      indentNumber: r.indentNumber,
+      timestamp: r.timestamp || r.createdAt,
+      itemName: r.itemName || "",
+      itemCode: r.itemCode || "",
+      quantity: r.quantity || 0,
+      planned4: r.planned4,
+      actual4: hasPOEntry ? r.actual4 : null,
+      delay4: null,
+
+      approvedBy: r.approvedBy || "",
+      selectedVendor: r.selectedVendor || "",
+      finalApprovedBy: r.finalApprovedBy || "",
+      negotiationRemarks: r.negotiationRemarks || "",
+
+      vendor1Name: r.vendor1Name || "",
+      vendor1Rate: r.vendor1Rate ?? "",
+      vendor1Terms: r.vendor1Terms || "",
+      vendor1DeliveryDate: r.vendor1DeliveryDate || "",
+      vendor1WarrantyType: r.vendor1WarrantyType || "",
+      vendor1Attachment: r.vendor1Attachment || "",
+
+      vendor2Name: r.vendor2Name || "",
+      vendor2Rate: r.vendor2Rate ?? "",
+      vendor2Terms: r.vendor2Terms || "",
+      vendor2DeliveryDate: r.vendor2DeliveryDate || "",
+      vendor2WarrantyType: r.vendor2WarrantyType || "",
+      vendor2Attachment: r.vendor2Attachment || "",
+
+      vendor3Name: r.vendor3Name || "",
+      vendor3Rate: r.vendor3Rate ?? "",
+      vendor3Terms: r.vendor3Terms || "",
+      vendor3DeliveryDate: r.vendor3DeliveryDate || "",
+      vendor3WarrantyType: r.vendor3WarrantyType || "",
+      vendor3Attachment: r.vendor3Attachment || "",
+
+      poNumber: hasPOEntry ? (r.poNumber || "") : "",
+      basicValue: hasPOEntry ? (r.basicValue ?? "") : "",
+      totalWithTax: hasPOEntry ? (r.totalWithTax ?? "") : "",
+      poTotal: hasPOEntry ? (r.poTotal ?? null) : null,
+      hsn: hasPOEntry ? (r.hsn || "") : "",
+      poCopy: hasPOEntry ? (r.poCopy || "") : "",
+      gst: hasPOEntry ? (r.gst || "") : "",
+      pkgAmount: hasPOEntry ? (r.pkgAmount ?? "") : "",
+      pkgGST: hasPOEntry ? (r.pkgGST || "") : "",
+      estimatedFollowUpVendor: hasPOEntry ? (r.estimatedFollowUpVendor || null) : null,
+      remarksFollowUpVendor: hasPOEntry ? (r.remarksFollowUpVendor || "") : "",
+      purchaser: r.purchaser || null,
+      warehouseLocation: r.warehouseLocation || "",
+    },
+  };
+}
+
+// Server-paginated via pfms_po_entry_page / pfms_po_entry_counts RPCs.
+// Also serves ?poNumber=... for the admin History PO-group edit modal.
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
-    const view = searchParams.get("view") === "history" ? "history" : "pending";
-    const page = Math.max(0, parseInt(searchParams.get("page") || "0", 10) || 0);
-    const search = (searchParams.get("search") || "").toLowerCase().trim();
+    const tabParam = searchParams.get("tab") === "history" ? "history" : "pending";
+    const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10) || 1);
+    const pageSize = Math.min(200, Math.max(1, parseInt(searchParams.get("pageSize") || "25", 10) || 25));
+    const search = (searchParams.get("search") || "").trim();
+    const escapedSearch = search ? escapeLike(search) : "";
     const locationFilter = searchParams.get("location") || "All";
-    const sortDir = searchParams.get("sort") === "desc" ? "desc" : "asc";
-    const limit = search ? 200 : 100;
+    const sortDesc = searchParams.get("sort") === "desc";
     const role = searchParams.get("role");
-    const records = searchParams.get("records");
+    const records = searchParams.get("records") || "ALL";
 
     // Admin History-edit tool: every indent sharing one PO Number, with enough context
     // (approvedQty, selected vendor + its Update-3-Vendors rate) to edit Basic Value/GST%
@@ -143,148 +150,41 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    let raw: { indents: any[]; cancelledNos: Set<string> };
-    if (poEntryRawCache && poEntryRawCache.expiresAt > Date.now()) {
-      raw = poEntryRawCache;
-    } else {
-      raw = await fetchRawPoEntryData();
-      poEntryRawCache = { ...raw, expiresAt: Date.now() + PO_ENTRY_CACHE_TTL_MS };
-    }
-    const { indents, cancelledNos } = raw;
+    const [countsRes, pageRes] = await Promise.all([
+      supabase.rpc("pfms_po_entry_counts", {
+        p_role: role,
+        p_access: records,
+        p_location: locationFilter,
+        p_search: escapedSearch || null,
+      }),
+      supabase.rpc("pfms_po_entry_page", {
+        p_tab: tabParam === "history" ? "completed" : "pending",
+        p_role: role,
+        p_access: records,
+        p_location: locationFilter,
+        p_search: escapedSearch || null,
+        p_sort_desc: sortDesc,
+        p_limit: pageSize,
+        p_offset: (page - 1) * pageSize,
+      }),
+    ]);
 
-    const mappedData = indents
-      .map((row: any) => {
-        const negotiationArray = row.negotiation;
-        const negotiationData = Array.isArray(negotiationArray) ? (negotiationArray[0] || {}) : (negotiationArray || {});
+    if (countsRes.error) throw countsRes.error;
+    if (pageRes.error) throw pageRes.error;
 
-        const approvalArray = row.approval;
-        const approval = Array.isArray(approvalArray) ? (approvalArray[0] || {}) : (approvalArray || {});
-
-        const vendorsArray = row.update3Vendors;
-        const vendors = Array.isArray(vendorsArray) ? (vendorsArray[0] || {}) : (vendorsArray || {});
-
-        const poArray = row.poEntry;
-        const hasPOEntry = Array.isArray(poArray) ? poArray.length > 0 : !!poArray;
-        const poData = hasPOEntry ? (Array.isArray(poArray) ? poArray[0] : poArray) : {};
-
-        const status = hasPOEntry ? "completed" : "pending";
-
-        return {
-          id: `${row.indentNo}-${negotiationData.id}`,
-          dbId: negotiationData.id,
-          rowIndex: null,
-          stage: 5,
-          status: status,
-          createdAt: negotiationData.timestamp, // actual completion date of Stage 4
-          history: hasPOEntry ? [{ stage: 5, date: poData.timestamp || negotiationData.timestamp, data: {} }] : [],
-          data: {
-            indentNumber: row.indentNo,
-            timestamp: row.timestamp || negotiationData.timestamp,
-            itemName: row.itemName || "",
-            itemCode: row.itemCode || "",
-            quantity: approval.approvedQty || 0, // approvedQty from Stage 2
-            planned4: negotiationData.plannedPOEntry, // plannedPOEntry from negotiation table
-            actual4: hasPOEntry ? poData.timestamp : null, // actual PO entry date
-            delay4: null,
-
-            approvedBy: negotiationData.finalApprovedBy || "",
-            selectedVendor: negotiationData.selectedVendorName || "",
-            finalApprovedBy: negotiationData.finalApprovedBy || "",
-            negotiationRemarks: negotiationData.negotiationRemarks || "",
-
-            // Vendor comparison fields for display/selection
-            vendor1Name: vendors.vendor1Name || "",
-            vendor1Rate: vendors.vendor1Rate || "",
-            vendor1Terms: vendors.vendor1Terms || "",
-            vendor1DeliveryDate: vendors.vendor1DeliveryDate || "",
-            vendor1Attachment: vendors.vendor1Attachment || "",
-
-            vendor2Name: vendors.vendor2Name || "",
-            vendor2Rate: vendors.vendor2Rate || "",
-            vendor2Terms: vendors.vendor2Terms || "",
-            vendor2DeliveryDate: vendors.vendor2DeliveryDate || "",
-            vendor2Attachment: vendors.vendor2Attachment || "",
-
-            vendor3Name: vendors.vendor3Name || "",
-            vendor3Rate: vendors.vendor3Rate || "",
-            vendor3Terms: vendors.vendor3Terms || "",
-            vendor3DeliveryDate: vendors.vendor3DeliveryDate || "",
-            vendor3Attachment: vendors.vendor3Attachment || "",
-
-            // PO info (if completed)
-            poNumber: hasPOEntry ? (poData.poNumber || "") : "",
-            basicValue: hasPOEntry ? (poData.basicValue || "") : "",
-            totalWithTax: hasPOEntry ? (poData.totalWithTax || "") : "",
-            hsn: hasPOEntry ? (poData.hsn || "") : "",
-            poCopy: hasPOEntry ? (poData.poCopy || "") : "",
-            gst: hasPOEntry ? (poData.gst || "") : "",
-            pkgAmount: hasPOEntry ? (poData.pkgAmount || "") : "",
-            pkgGST: hasPOEntry ? (poData.pkgGST || "") : "",
-            estimatedFollowUpVendor: hasPOEntry ? (poData.estimatedFollowUpVendor || null) : null,
-            remarksFollowUpVendor: hasPOEntry ? (poData.remarksFollowUpVendor || "") : "",
-            purchaser: row.purchaser || null,
-            warehouseLocation: row.warehouseLocation || ""
-          }
-        };
-      })
-      .filter((row: any) => {
-        if (row.status === "pending" && cancelledNos.has(row.data.indentNumber)) {
-          return false;
-        }
-        return true;
-      })
+    const countsRow = Array.isArray(countsRes.data) ? countsRes.data[0] : countsRes.data;
+    const pendingCount = Number(countsRow?.pending_count || 0);
+    const historyCount = Number(countsRow?.history_count || 0);
+    const rows = (pageRes.data || [])
+      .map(mapRpcRow)
       .filter((row: any) => canViewPurchaserRecord(row.data.purchaser, records, role));
-
-    const pendingAll = mappedData.filter((r: any) => r.status === "pending");
-    const completedAll = mappedData.filter((r: any) => r.status === "completed");
-
-    if (view === "pending") {
-      return NextResponse.json({
-        success: true,
-        pending: pendingAll,
-        historyCount: completedAll.length,
-      });
-    }
-
-    // Per-PO grand total across every completed record (not just this page).
-    const poTotals: Record<string, number> = {};
-    for (const r of completedAll) {
-      const po = r.data.poNumber;
-      if (po && po !== "-") {
-        const amount = parseFloat(String(r.data.totalWithTax || "0").replace(/[^0-9.]/g, "")) || 0;
-        poTotals[po] = (poTotals[po] || 0) + amount;
-      }
-    }
-
-    let filteredHistory = completedAll;
-    if (locationFilter !== "All") {
-      filteredHistory = filteredHistory.filter((r: any) => r.data.warehouseLocation === locationFilter);
-    }
-    if (search) {
-      filteredHistory = filteredHistory.filter((r: any) => {
-        const selectedId = String(r.data.selectedVendor || "1");
-        const idx = parseInt(selectedId.toLowerCase().replace("vendor", "").trim(), 10) || 1;
-        const vName = r.data[`vendor${idx}Name`] || "";
-        return (
-          r.data.indentNumber?.toLowerCase().includes(search) ||
-          r.data.itemName?.toLowerCase().includes(search) ||
-          vName.toLowerCase().includes(search) ||
-          String(r.data.poNumber || "").toLowerCase().includes(search)
-        );
-      });
-    }
-
-    filteredHistory = sortByIndentNumber(filteredHistory, sortDir);
-
-    const totalCount = filteredHistory.length;
-    const pageStart = page * limit;
-    const pagedHistory = filteredHistory.slice(pageStart, pageStart + limit);
 
     return NextResponse.json({
       success: true,
-      history: pagedHistory,
-      totalCount,
-      poTotals,
+      data: rows,
+      totalCount: tabParam === "history" ? historyCount : pendingCount,
+      pendingCount,
+      historyCount,
     });
   } catch (error: any) {
     console.error("Error fetching PO entries:", error);
@@ -319,7 +219,6 @@ export async function POST(request: NextRequest) {
         .eq("indentNo", indentNo);
 
       if (updateError) throw updateError;
-      poEntryRawCache = null;
       return NextResponse.json({ success: true });
     }
 
@@ -403,7 +302,6 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      poEntryRawCache = null;
       return NextResponse.json({ success: true });
     }
 
@@ -460,8 +358,6 @@ export async function POST(request: NextRequest) {
           })
           .eq("indentNo", recordIndentNo);
       }
-
-      poEntryRawCache = null;
 
       // OTP orders this PO covers (ticked in the PO form). The PO is already saved, so an OTP
       // failure is reported back, not thrown: the purchaser sees it and the PO stays intact.

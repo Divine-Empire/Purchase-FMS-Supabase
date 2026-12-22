@@ -11,7 +11,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
-import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import {
   Select,
   SelectContent,
@@ -19,24 +18,30 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { FileText, Loader2, Search, ClipboardCheck, RefreshCw, Eye, ClipboardList, History } from "lucide-react";
+import {
+  FileText,
+  Loader2,
+  Search,
+  ClipboardCheck,
+  RefreshCw,
+  Eye,
+  ClipboardList,
+  History,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 import { getFmsTimestamp, cn, formatDateTimeDash, parseSheetDate } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import { Badge } from "@/components/ui/badge";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
+import { useDebounce } from "@/hooks/use-debounce";
+import { useColumnVisibility } from "@/hooks/use-column-visibility";
+import { ColumnSelector } from "@/components/column-selector";
 import MaterialTestingPending from "./material-testing-pending";
 import MaterialTestingHistory from "./material-testing-history";
-
-const toBase64 = (file: File) => new Promise<string>((resolve, reject) => {
-  const reader = new FileReader();
-  reader.readAsDataURL(file);
-  reader.onload = () => resolve(reader.result as string);
-  reader.onerror = error => reject(error);
-});
 
 interface SearchableSrnDropdownProps {
   value: string;
@@ -72,7 +77,7 @@ function SearchableSrnDropdown({ value, onChange, options, placeholder }: Search
     <div ref={containerRef} className="relative w-full">
       <input
         type="text"
-        className="flex h-9 w-full rounded-md border border-slate-200 bg-white px-3 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-indigo-500 transition-colors"
+        className="flex h-9 w-full rounded-md border border-input bg-card px-3 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring transition-colors"
         placeholder={placeholder}
         value={search}
         onChange={(e) => {
@@ -83,12 +88,12 @@ function SearchableSrnDropdown({ value, onChange, options, placeholder }: Search
         required
       />
       {isOpen && filteredOptions.length > 0 && (
-        <div className="absolute z-50 w-full mt-1 bg-white border border-slate-200 rounded-lg shadow-lg max-h-40 overflow-y-auto">
+        <div className="absolute z-50 w-full mt-1 bg-card border border-border rounded-lg shadow-lg max-h-40 overflow-y-auto">
           {filteredOptions.map((opt) => (
             <button
               key={opt}
               type="button"
-              className="w-full text-left px-3 py-2 text-xs hover:bg-slate-100 transition-colors focus:bg-slate-100 focus:outline-none"
+              className="w-full text-left px-3 py-2 text-xs hover:bg-accent transition-colors focus:bg-accent focus:outline-none"
               onClick={() => {
                 onChange(opt);
                 setSearch(opt);
@@ -139,31 +144,85 @@ const HISTORY_COLUMNS = [
 const FILE_FIELDS = new Set(["poCopy", "receivedItemImage", "billAttachment", "rejectPhoto", "damageImage"]);
 const AMOUNT_FIELDS = new Set(["freightAmount", "advanceAmount", "basicValue", "totalWithTax", "ratePerQty", "paymentAmountHydra", "paymentAmountLabour", "paymentAmountHamali"]);
 
-const HISTORY_DEFAULT_LIMIT = 100;
-const HISTORY_FILTERED_LIMIT = 200;
+interface MaterialTestingOptions {
+  engineersOptions: string[];
+  qcChecklistOptions: string[];
+  rejectTypeQcOptions: string[];
+}
+
+// Module-scope cache + in-flight dedupe for QC dropdown lists (~0.5 kB, lazy on modal open).
+let cachedMtOptions: MaterialTestingOptions | null = null;
+let mtOptionsInFlight: Promise<MaterialTestingOptions> | null = null;
+
+async function loadMaterialTestingOptions(): Promise<MaterialTestingOptions> {
+  if (cachedMtOptions) return cachedMtOptions;
+  if (!mtOptionsInFlight) {
+    mtOptionsInFlight = fetch("/api/dropdowns?section=material-testing-options")
+      .then((res) => res.json())
+      .then((json) => {
+        if (!json?.success || !json.data) {
+          mtOptionsInFlight = null;
+          return { engineersOptions: [], qcChecklistOptions: [], rejectTypeQcOptions: [] };
+        }
+        cachedMtOptions = {
+          engineersOptions: json.data.engineersOptions || [],
+          qcChecklistOptions: json.data.qcChecklistOptions || [],
+          rejectTypeQcOptions: json.data.rejectTypeQcOptions || [],
+        };
+        return cachedMtOptions;
+      })
+      .catch((e) => {
+        console.error("Failed to fetch material testing options:", e);
+        mtOptionsInFlight = null;
+        return { engineersOptions: [], qcChecklistOptions: [], rejectTypeQcOptions: [] };
+      });
+  }
+  return mtOptionsInFlight;
+}
 
 export default function MaterialTesting() {
   const { role, records: recordsAccess } = useAuth();
   const [open, setOpen] = useState(false);
-  const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
+  const [selectedRecord, setSelectedRecord] = useState<any>(null);
   const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
-  const [pendingRaw, setPendingRaw] = useState<any[]>([]);
-  const [historyRecords, setHistoryRecords] = useState<any[]>([]);
+
+  const [pendingRows, setPendingRows] = useState<any[]>([]);
+  const [historyRows, setHistoryRows] = useState<any[]>([]);
+  const [pendingCount, setPendingCount] = useState(0);
   const [historyCount, setHistoryCount] = useState(0);
-  const [historyTotalCount, setHistoryTotalCount] = useState(0);
-  const [historyPage, setHistoryPage] = useState(0);
+  const [pendingPage, setPendingPage] = useState(1);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [pendingPageSize, setPendingPageSize] = useState(25);
+  const [historyPageSize, setHistoryPageSize] = useState(25);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
   const [isLoading, setIsLoading] = useState(false);
-  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [qcEngineerList, setQcEngineerList] = useState<string[]>([]);
   const [checklistList, setChecklistList] = useState<string[]>([]);
   const [rejectTypeList, setRejectTypeList] = useState<string[]>([]);
-  const [partialQCRecords, setPartialQCRecords] = useState<any[]>([]);
+
   const [searchTerm, setSearchTerm] = useState("");
+  const debouncedSearch = useDebounce(searchTerm, 400);
   const warehouseOptions = useWarehouseOptions();
   const [locationFilter, setLocationFilter] = useState("All");
+  const [filterDialogOpen, setFilterDialogOpen] = useState(false);
+  const activeFilterCount = locationFilter !== "All" ? 1 : 0;
+
   const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
   const [selectedHistoryRecord, setSelectedHistoryRecord] = useState<any>(null);
+
+  const pendingColumnPanel = useColumnVisibility("pfms_material_testing_cols_pending", PENDING_COLUMNS);
+  const historyColumnPanel = useColumnVisibility("pfms_material_testing_cols_history", HISTORY_COLUMNS);
+  const columnPanel = activeTab === "pending" ? pendingColumnPanel : historyColumnPanel;
+  const visiblePendingColumnsList = useMemo(
+    () => PENDING_COLUMNS.filter((c) => pendingColumnPanel.visible[c.key] !== false),
+    [pendingColumnPanel.visible]
+  );
+  const visibleHistoryColumnsList = useMemo(
+    () => HISTORY_COLUMNS.filter((c) => historyColumnPanel.visible[c.key] !== false),
+    [historyColumnPanel.visible]
+  );
 
   const [formData, setFormData] = useState({
     qcBy: "",
@@ -181,153 +240,96 @@ export default function MaterialTesting() {
   });
 
   const [serialNoList, setSerialNoList] = useState<string[]>([]);
-  const [isSerialsLoading, setIsSerialsLoading] = useState(false);
-
-  const [selectedPendingColumns, setSelectedPendingColumns] = useState<string[]>(
-    PENDING_COLUMNS.map((c) => c.key)
-  );
-
-  const [selectedHistoryColumns, setSelectedHistoryColumns] = useState<string[]>(
-    HISTORY_COLUMNS.map((c) => c.key)
-  );
-
-  const fetchData = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const params = new URLSearchParams({ view: "pending" });
-      if (role) params.set("role", role);
-      if (recordsAccess) params.set("records", recordsAccess);
-
-      const [dropRes, dataRes] = await Promise.all([
-        fetch("/api/dropdowns"),
-        fetch(`/api/material-testing?${params.toString()}`),
-      ]);
-
-      const dropJson = await dropRes.json();
-      const dataJson = await dataRes.json();
-
-      if (dropJson.success && dropJson.data) {
-        setQcEngineerList(dropJson.data.engineersOptions || []);
-        setChecklistList(dropJson.data.qcChecklistOptions || []);
-        setRejectTypeList(dropJson.data.rejectTypeQcOptions || []);
-      }
-
-      if (dataJson.success) {
-        setPendingRaw(dataJson.pending || []);
-        setHistoryCount(dataJson.historyCount || 0);
-      } else {
-        toast.error(dataJson.error || "Failed to load testing records");
-      }
-    } catch {
-      toast.error("Failed to load data");
-    } finally {
-      setIsLoading(false);
-    }
-  }, [role, recordsAccess]);
 
   useEffect(() => {
-    fetchData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (!open) return;
+    let cancelled = false;
+    loadMaterialTestingOptions().then((opts) => {
+      if (cancelled) return;
+      setQcEngineerList(opts.engineersOptions);
+      setChecklistList(opts.qcChecklistOptions);
+      setRejectTypeList(opts.rejectTypeQcOptions);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    setPendingPage(1);
+    setHistoryPage(1);
+  }, [debouncedSearch, locationFilter]);
+
+  useEffect(() => {
+    const page = activeTab === "pending" ? pendingPage : historyPage;
+    const pageSize = activeTab === "pending" ? pendingPageSize : historyPageSize;
+    const controller = new AbortController();
+    setIsLoading(true);
+
+    const qs = new URLSearchParams({
+      tab: activeTab,
+      page: String(page),
+      pageSize: String(pageSize),
+      location: locationFilter,
+    });
+    if (debouncedSearch) qs.set("search", debouncedSearch);
+    if (role) qs.set("role", role);
+    if (recordsAccess) qs.set("records", recordsAccess);
+
+    fetch(`/api/material-testing?${qs.toString()}`, { signal: controller.signal })
+      .then((res) => res.json())
+      .then((json) => {
+        if (!json.success) {
+          toast.error(json.error || "Failed to load testing records");
+          return;
+        }
+        if (activeTab === "pending") setPendingRows(json.data || []);
+        else setHistoryRows(json.data || []);
+        setPendingCount(json.pendingCount || 0);
+        setHistoryCount(json.historyCount || 0);
+      })
+      .catch((e) => {
+        if (e.name !== "AbortError") {
+          console.error("Fetch error Material Testing:", e);
+          toast.error("Failed to load data");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [
+    activeTab,
+    pendingPage,
+    historyPage,
+    pendingPageSize,
+    historyPageSize,
+    debouncedSearch,
+    locationFilter,
+    role,
+    recordsAccess,
+    refreshNonce,
+  ]);
+
+  const refreshData = useCallback(() => {
+    setRefreshNonce((n) => n + 1);
   }, []);
 
-  const fetchHistory = useCallback(async () => {
-    setIsHistoryLoading(true);
+  const fetchSerialsForRecord = useCallback(async (liftNo: string) => {
     try {
-      const params = new URLSearchParams({
-        view: "history",
-        page: String(historyPage),
-      });
-      if (searchTerm) params.set("search", searchTerm);
-      if (role) params.set("role", role);
-      if (recordsAccess) params.set("records", recordsAccess);
-
-      const res = await fetch(`/api/material-testing?${params.toString()}`);
-      const json = await res.json();
-      if (json.success) {
-        setHistoryRecords(json.history || []);
-        setHistoryTotalCount(json.totalCount || 0);
-      } else {
-        toast.error(json.error || "Failed to load history");
-      }
-    } catch {
-      toast.error("Failed to load history");
-    } finally {
-      setIsHistoryLoading(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyPage, searchTerm, role, recordsAccess]);
-
-  const historyLoadedRef = React.useRef(false);
-  useEffect(() => {
-    if (activeTab !== "history") return;
-    const debounceMs = historyLoadedRef.current ? 350 : 0;
-    const timer = setTimeout(() => {
-      historyLoadedRef.current = true;
-      fetchHistory();
-    }, debounceMs);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, historyPage, searchTerm]);
-
-  useEffect(() => {
-    setHistoryPage(0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchTerm]);
-
-  // `pending` also drives the QC-entry modal by looking up a record by id.
-  const selectedRecord = useMemo(
-    () => pendingRaw.find((r) => r.id === selectedRecordId) ?? null,
-    [pendingRaw, selectedRecordId]
-  );
-
-  // Pending is a small, always-fully-loaded dataset (server already applies
-  // purchaser-visibility), so search filtering here stays client-side — only
-  // History needs server-side filtering + pagination.
-  const pending = useMemo(() => {
-    const searchLower = searchTerm.toLowerCase();
-    return pendingRaw.filter((r) => {
-      if (locationFilter !== "All" && r.data.warehouse !== locationFilter) return false;
-      if (!searchLower) return true;
-      return (
-        r.data.indentNumber?.toLowerCase().includes(searchLower) ||
-        r.data.itemName?.toLowerCase().includes(searchLower) ||
-        r.data.vendorName?.toLowerCase().includes(searchLower) ||
-        String(r.data.poNumber || "").toLowerCase().includes(searchLower) ||
-        String(r.data.invoiceNumber || "").toLowerCase().includes(searchLower)
-      );
-    });
-  }, [pendingRaw, searchTerm, locationFilter]);
-
-  const hasHistoryFilter = !!searchTerm;
-  const historyLimit = hasHistoryFilter ? HISTORY_FILTERED_LIMIT : HISTORY_DEFAULT_LIMIT;
-  const history = useMemo(
-    () =>
-      locationFilter === "All"
-        ? historyRecords
-        : historyRecords.filter((r) => r.data?.warehouse === locationFilter),
-    [historyRecords, locationFilter]
-  );
-
-  const fetchSerialsForRecord = useCallback(async (indentNumber: string, liftNo: string) => {
-    setIsSerialsLoading(true);
-    try {
-      const res = await fetch(`/api/serial-generation?liftNo=${liftNo}`);
+      const res = await fetch(`/api/serial-generation?liftNo=${encodeURIComponent(liftNo)}`);
       const json = await res.json();
       if (json.success) {
         setSerialNoList(json.serials || []);
       }
     } catch (e) {
       console.error("Failed to fetch serial numbers", e);
-    } finally {
-      setIsSerialsLoading(false);
     }
   }, []);
 
-  const handleOpenForm = useCallback((recordId: string) => {
-    const record = pendingRaw.find((r) => r.id === recordId);
-    if (!record) return;
-
-    setSelectedRecordId(recordId);
+  const handleOpenForm = useCallback((record: any) => {
+    setSelectedRecord(record);
     setFormData({
       qcBy: "",
       qcDate: getFmsTimestamp().split(" ")[0],
@@ -345,12 +347,15 @@ export default function MaterialTesting() {
     setSerialNoList([]);
     setOpen(true);
 
-    fetchSerialsForRecord(record.data.indentNumber, record.data.liftNo);
-  }, [pendingRaw, fetchSerialsForRecord]);
+    fetchSerialsForRecord(record.data.liftNo);
+  }, [fetchSerialsForRecord]);
 
   const isFormValid = useMemo(() => {
     if (!formData.qcDate || !formData.workingCondition) return false;
-    const isPassed = formData.workingCondition === "Passed" || formData.workingCondition === "Passed but Concern" || formData.workingCondition === "Passed but quality concern";
+    const isPassed =
+      formData.workingCondition === "Passed" ||
+      formData.workingCondition === "Passed but Concern" ||
+      formData.workingCondition === "Passed but quality concern";
     if (isPassed) {
       return !!(
         formData.qcBy &&
@@ -379,7 +384,10 @@ export default function MaterialTesting() {
 
     setIsSubmitting(true);
     try {
-      const isPassed = formData.workingCondition === "Passed" || formData.workingCondition === "Passed but Concern" || formData.workingCondition === "Passed but quality concern";
+      const isPassed =
+        formData.workingCondition === "Passed" ||
+        formData.workingCondition === "Passed but Concern" ||
+        formData.workingCondition === "Passed but quality concern";
 
       const uploadFile = async (file: File) => {
         const formDataUpload = new FormData();
@@ -396,21 +404,15 @@ export default function MaterialTesting() {
       let serialNosStrList: string[] = [];
       let imageUrlsStrList: string[] = [];
 
-      if (isPassed && formData.srnEntries.length > 0) {
+      const entries = isPassed
+        ? formData.srnEntries
+        : formData.workingCondition === "Rejected"
+          ? formData.rejectSrnEntries
+          : [];
+
+      if (entries.length > 0) {
         const srnData = await Promise.all(
-          formData.srnEntries.map(async (entry) => {
-            let imageUrl = "";
-            if (entry.image instanceof File) {
-              imageUrl = await uploadFile(entry.image);
-            }
-            return { srn: entry.srn, image: imageUrl };
-          })
-        );
-        serialNosStrList = srnData.map((d) => d.srn).filter(Boolean);
-        imageUrlsStrList = srnData.map((d) => d.image).filter(Boolean);
-      } else if (formData.workingCondition === "Rejected" && formData.rejectSrnEntries.length > 0) {
-        const srnData = await Promise.all(
-          formData.rejectSrnEntries.map(async (entry) => {
+          entries.map(async (entry) => {
             let imageUrl = "";
             if (entry.image instanceof File) {
               imageUrl = await uploadFile(entry.image);
@@ -451,15 +453,13 @@ export default function MaterialTesting() {
       invalidateSidebarCounts();
       toast.success("Quality Check recorded successfully.");
       setOpen(false);
-      fetchData();
+      refreshData();
     } catch (error: any) {
       toast.error(error.message || "Submission failed");
     } finally {
       setIsSubmitting(false);
     }
-  }, [selectedRecord, formData, fetchData]);
-
-  const formatDateDash = (dateStr: any) => formatDateTimeDash(dateStr);
+  }, [selectedRecord, formData, refreshData]);
 
   const safeValue = useCallback((record: any, key: string) => {
     try {
@@ -470,7 +470,7 @@ export default function MaterialTesting() {
         const url = data[key];
         if (!url || String(url).trim() === "" || url === "-") return "-";
         return (
-          <a href={String(url)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 text-xs text-blue-600 hover:underline justify-center">
+          <a href={String(url)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs text-sidebar-primary hover:underline justify-center">
             <FileText className="w-3.5 h-3.5" />
             <span className="truncate max-w-20">View</span>
           </a>
@@ -500,7 +500,7 @@ export default function MaterialTesting() {
             type="button"
             variant="ghost"
             size="icon"
-            className="h-8 w-8 text-slate-500 hover:text-blue-600 hover:bg-blue-50 transition-colors justify-center"
+            className="h-8 w-8 text-muted-foreground hover:text-sidebar-primary hover:bg-accent transition-colors"
             onClick={(e) => {
               e.stopPropagation();
               setSelectedHistoryRecord(record);
@@ -538,7 +538,7 @@ export default function MaterialTesting() {
       const val = data[key];
       const lowKey = key.toLowerCase();
       if (lowKey.includes("date") || lowKey.includes("plan") || lowKey.includes("actual")) {
-        return formatDateDash(val);
+        return formatDateTimeDash(val);
       }
 
       if (val === undefined || val === null || String(val).trim() === "") return "-";
@@ -548,291 +548,236 @@ export default function MaterialTesting() {
     }
   }, []);
 
-  const ColumnSelector = () => (
-    <Popover>
-      <PopoverTrigger asChild>
-        <Button variant="outline" className="w-40 justify-start border-indigo-100/80 text-indigo-700 bg-white hover:bg-indigo-50/50 hover:text-indigo-800 shadow-2xs rounded-lg font-semibold text-xs transition-colors h-9">
-          {activeTab === "pending"
-            ? selectedPendingColumns.length === PENDING_COLUMNS.length
-              ? "All columns"
-              : `${selectedPendingColumns.length} columns selected`
-            : selectedHistoryColumns.length === HISTORY_COLUMNS.length
-              ? "All columns"
-              : `${selectedHistoryColumns.length} columns selected`
-          }
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent className="w-56 p-2 max-h-96 overflow-y-auto">
-        <div className="space-y-2">
-          <div className="flex items-center space-x-2 pb-2 border-b border-slate-100">
-            <Checkbox
-              id="select-all-cols"
-              checked={
-                activeTab === "pending"
-                  ? selectedPendingColumns.length === PENDING_COLUMNS.length
-                  : selectedHistoryColumns.length === HISTORY_COLUMNS.length
-              }
-              onCheckedChange={(checked) => {
-                if (activeTab === "pending") {
-                  setSelectedPendingColumns(checked ? PENDING_COLUMNS.map(c => c.key) : []);
-                } else {
-                  setSelectedHistoryColumns(checked ? HISTORY_COLUMNS.map(c => c.key) : []);
-                }
-              }}
-            />
-            <Label htmlFor="select-all-cols" className="text-sm font-semibold cursor-pointer">Select All</Label>
-          </div>
-          {(activeTab === "pending" ? PENDING_COLUMNS : HISTORY_COLUMNS).map((c) => (
-            <div key={c.key} className="flex items-center space-x-2 py-1.5 hover:bg-slate-50 px-1 rounded">
-              <Checkbox
-                id={`col-${c.key}`}
-                checked={
-                  activeTab === "pending"
-                    ? selectedPendingColumns.includes(c.key)
-                    : selectedHistoryColumns.includes(c.key)
-                }
-                onCheckedChange={(checked) => {
-                  if (activeTab === "pending") {
-                    setSelectedPendingColumns(prev => checked ? [...prev, c.key] : prev.filter(k => k !== c.key));
-                  } else {
-                    setSelectedHistoryColumns(prev => checked ? [...prev, c.key] : prev.filter(k => k !== c.key));
-                  }
-                }}
-              />
-              <Label htmlFor={`col-${c.key}`} className="text-xs cursor-pointer flex-1">{c.label}</Label>
-            </div>
-          ))}
-        </div>
-      </PopoverContent>
-    </Popover>
-  );
-
   return (
-    <div className="flex flex-col h-full bg-slate-50/30 p-6 overflow-hidden">
-      {/* Header Card */}
-      <div className="mb-6 p-6 bg-gradient-to-r from-indigo-50/50 via-blue-50/20 to-white border border-indigo-100/60 rounded-xl shadow-xs shrink-0">
-        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-          <div className="flex items-center gap-4">
-            <div className="p-3 bg-gradient-to-br from-indigo-500 to-indigo-700 rounded-lg shadow-indigo-100 shadow-xl text-white">
-              <ClipboardCheck className="w-6 h-6" />
-            </div>
-            <div>
-              <h2 className="text-2xl font-extrabold text-indigo-950 tracking-tight">Stage 8: Material Testing</h2>
-              <p className="text-xs text-slate-500 mt-1">Manage inspections and SRN entries</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-4">
-            <div className="relative w-full max-w-sm">
-              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-indigo-500" />
+    <div className="h-full flex flex-col p-2 sm:p-4 gap-2 bg-background overflow-hidden">
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => setActiveTab(v as "pending" | "history")}
+        className="w-full flex-1 flex flex-col min-h-0 gap-2"
+      >
+        <div className="shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <TabsList className="bg-muted p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-border w-full sm:w-auto shadow-2xs">
+              <TabsTrigger
+                value="pending"
+                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-foreground"
+              >
+                <ClipboardList className="w-5 h-5 opacity-80 shrink-0" />
+                <span className="font-bold">Pending</span>
+                <Badge
+                  variant="secondary"
+                  className={cn(
+                    "px-2.5 py-0.5 font-extrabold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
+                    activeTab === "pending" ? "bg-white text-red-600 shadow-xs" : "bg-red-100 text-red-700"
+                  )}
+                >
+                  {pendingCount}
+                </Badge>
+              </TabsTrigger>
+              <TabsTrigger
+                value="history"
+                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-foreground"
+              >
+                <History className="w-5 h-5 opacity-80 shrink-0" />
+                <span className="font-bold">History</span>
+                <Badge
+                  variant="secondary"
+                  className={cn(
+                    "px-2.5 py-0.5 font-bold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
+                    activeTab === "history" ? "bg-white text-emerald-600 shadow-xs" : "bg-green-100 text-green-800"
+                  )}
+                >
+                  {historyCount}
+                </Badge>
+              </TabsTrigger>
+            </TabsList>
+
+            <div className="relative w-full sm:flex-1 sm:min-w-[200px] sm:max-w-sm">
+              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
               <Input
-                placeholder="Search records..."
+                placeholder="Search Indent, Lift, Item, Vendor, PO..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                className="pl-9 bg-white border-indigo-100 focus-visible:ring-indigo-500"
+                className="h-9 pl-9 bg-card border-input focus:ring-ring focus:border-ring"
               />
             </div>
-            <Select value={locationFilter} onValueChange={setLocationFilter}>
-              <SelectTrigger className="bg-white border-slate-200 rounded-lg shadow-sm h-10 w-[160px]">
-                <SelectValue placeholder="Location" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="All">All Locations</SelectItem>
-                {warehouseOptions.map((loc) => (
-                  <SelectItem key={loc} value={loc}>{loc}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <div className="h-8 w-px bg-indigo-100/60 hidden md:block" />
-            <div className="flex items-center gap-2">
-              <div className="flex flex-col text-right leading-none hidden md:block">
-                <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Show</span>
-                <span className="text-[11px] font-extrabold text-indigo-950">Columns:</span>
-              </div>
-              <ColumnSelector />
-            </div>
+
+            <button
+              type="button"
+              onClick={() => setFilterDialogOpen(true)}
+              className="inline-flex h-9 shrink-0 items-center gap-2 rounded-md border border-input bg-card px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+              Filters
+              {activeFilterCount > 0 && (
+                <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">{activeFilterCount}</span>
+              )}
+            </button>
+
+            <ColumnSelector
+              options={activeTab === "pending" ? PENDING_COLUMNS : HISTORY_COLUMNS}
+              visible={columnPanel.visible}
+              onToggle={columnPanel.toggle}
+              onSelectAll={columnPanel.showAll}
+              onHideAll={() => columnPanel.hideAll()}
+            />
+
             <Button
               variant="outline"
               size="icon"
-              onClick={() => {
-                fetchData();
-                if (activeTab === "history") fetchHistory();
-              }}
-              disabled={isLoading || isHistoryLoading}
-              className="bg-white hover:bg-slate-50 shrink-0 border-indigo-100/80 text-indigo-700"
+              onClick={refreshData}
+              disabled={isLoading}
+              aria-label="Refresh"
+              className="h-9 w-9 shrink-0 bg-card border-input"
             >
-              <RefreshCw className={`h-4 w-4 ${isLoading || isHistoryLoading ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-4 w-4 ${isLoading ? "animate-spin" : ""}`} />
             </Button>
           </div>
         </div>
-      </div>
 
-      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as any)} className="w-full flex-1 flex flex-col overflow-hidden">
-        <div className="mb-4">
-          <TabsList className="bg-indigo-50/50 p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-indigo-100/50 w-[420px] shadow-2xs">
-            <TabsTrigger
-              value="pending"
-              className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
+        {filterDialogOpen && (
+          <div
+            className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40 p-4"
+            onClick={() => setFilterDialogOpen(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Filters"
+              className="flex max-h-[90vh] w-full max-w-md flex-col rounded-xl bg-card border border-border shadow-xl"
+              onClick={(e) => e.stopPropagation()}
             >
-              <ClipboardList className="w-5 h-5 opacity-80" />
-              <div className="flex flex-col items-start leading-none gap-1 text-left">
-                <span className="font-bold">Pending</span>
-                <span className="text-[10px] opacity-70 font-medium">Awaiting QC testing</span>
+              <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+                <h2 className="text-lg font-semibold text-foreground">Filters</h2>
+                <button
+                  type="button"
+                  onClick={() => setFilterDialogOpen(false)}
+                  className="rounded-md p-1 text-muted-foreground hover:bg-accent"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
-              <Badge variant="secondary" className={cn(
-                "px-2.5 py-0.5 font-extrabold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                activeTab === "pending"
-                  ? "bg-white text-red-600 shadow-xs"
-                  : "bg-red-100 text-red-700"
-              )}>
-                {pending.length}
-              </Badge>
-            </TabsTrigger>
-            <TabsTrigger
-              value="history"
-              className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
-            >
-              <History className="w-5 h-5 opacity-80" />
-              <div className="flex flex-col items-start leading-none gap-1 text-left">
-                <span className="font-bold">History</span>
-                <span className="text-[10px] opacity-70 font-medium">Completed inspections</span>
-              </div>
-              <Badge variant="secondary" className={cn(
-                "px-2.5 py-0.5 font-bold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                activeTab === "history"
-                  ? "bg-white text-emerald-600 shadow-xs"
-                  : "bg-green-100 text-green-800"
-              )}>
-                {historyLoadedRef.current ? historyTotalCount : historyCount}
-              </Badge>
-            </TabsTrigger>
-          </TabsList>
-        </div>
 
-      <div className="flex-1 overflow-hidden">
-        {isLoading && pendingRaw.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-[400px] text-slate-500 bg-white m-6 rounded-xl border border-dashed">
-            <div className="relative">
-              <div className="w-12 h-12 border-4 border-blue-100 rounded-full animate-pulse"></div>
-              <Loader2 className="w-12 h-12 animate-spin text-blue-600 absolute inset-0" />
-            </div>
-            <p className="mt-4 font-medium text-slate-900">Fetching records...</p>
-          </div>
-        ) : (
-          <div className="h-full overflow-auto p-4 lg:p-6">
-            <TabsContent value="pending" className="mt-0 focus-visible:outline-none">
-              <MaterialTestingPending
-                pending={pending}
-                handleOpenForm={handleOpenForm}
-                selectedPendingColumns={selectedPendingColumns}
-                PENDING_COLUMNS={PENDING_COLUMNS}
-                safeValue={safeValue}
-              />
-            </TabsContent>
-
-            <TabsContent value="history" className="mt-0 focus-visible:outline-none">
-              {isHistoryLoading ? (
-                <div className="flex flex-col items-center justify-center py-24 text-slate-500">
-                  <Loader2 className="w-8 h-8 animate-spin mb-3 text-blue-600" />
-                  <p className="font-medium">Loading history...</p>
+              <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+                <div className="space-y-1.5">
+                  <label className="text-sm font-semibold text-foreground">Location</label>
+                  <Select value={locationFilter} onValueChange={setLocationFilter}>
+                    <SelectTrigger className="w-full border-input bg-card">
+                      <SelectValue placeholder="All Locations" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="All">All Locations</SelectItem>
+                      {warehouseOptions.map((loc) => (
+                        <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
-              ) : (
-                <>
-                  <MaterialTestingHistory
-                    history={history}
-                    selectedHistoryColumns={selectedHistoryColumns}
-                    HISTORY_COLUMNS={HISTORY_COLUMNS}
-                    safeValue={safeValue}
-                  />
-                  {historyTotalCount > historyLimit && (
-                    <div className="flex items-center justify-between mt-3 text-sm text-slate-600">
-                      {hasHistoryFilter ? (
-                        <>
-                          <span>
-                            Showing {historyPage * historyLimit + 1}-
-                            {Math.min((historyPage + 1) * historyLimit, historyTotalCount)} of {historyTotalCount}
-                          </span>
-                          <div className="flex items-center gap-2">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={historyPage === 0 || isHistoryLoading}
-                              onClick={() => setHistoryPage((p) => Math.max(0, p - 1))}
-                            >
-                              Previous
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={(historyPage + 1) * historyLimit >= historyTotalCount || isHistoryLoading}
-                              onClick={() => setHistoryPage((p) => p + 1)}
-                            >
-                              Next
-                            </Button>
-                          </div>
-                        </>
-                      ) : (
-                        <span>
-                          Showing first {historyLimit} of {historyTotalCount} — search to see more
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </>
-              )}
-            </TabsContent>
+              </div>
+
+              <div className="flex items-center justify-between border-t border-border px-5 py-3">
+                <Button type="button" variant="ghost" size="sm" onClick={() => setLocationFilter("All")}>
+                  Reset
+                </Button>
+                <Button type="button" size="sm" onClick={() => setFilterDialogOpen(false)}>
+                  Done
+                </Button>
+              </div>
+            </div>
           </div>
         )}
-      </div>
+
+        <div className="flex-1 min-h-0">
+          <TabsContent value="pending" className="mt-0 outline-none h-full">
+            <MaterialTestingPending
+              pending={pendingRows}
+              handleOpenForm={handleOpenForm}
+              visibleColumns={visiblePendingColumnsList}
+              safeValue={safeValue}
+              fillHeight
+              page={pendingPage}
+              pageSize={pendingPageSize}
+              totalCount={pendingCount}
+              onPageChange={setPendingPage}
+              onPageSizeChange={(s) => {
+                setPendingPageSize(s);
+                setPendingPage(1);
+              }}
+              loading={isLoading && activeTab === "pending"}
+            />
+          </TabsContent>
+
+          <TabsContent value="history" className="mt-0 outline-none h-full">
+            <MaterialTestingHistory
+              history={historyRows}
+              visibleColumns={visibleHistoryColumnsList}
+              safeValue={safeValue}
+              fillHeight
+              page={historyPage}
+              pageSize={historyPageSize}
+              totalCount={historyCount}
+              onPageChange={setHistoryPage}
+              onPageSizeChange={(s) => {
+                setHistoryPageSize(s);
+                setHistoryPage(1);
+              }}
+              loading={isLoading && activeTab === "history"}
+            />
+          </TabsContent>
+        </div>
       </Tabs>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-lg sm:max-w-lg max-h-[90vh] flex flex-col p-0 overflow-hidden rounded-xl bg-white">
-          <DialogHeader className="p-6 bg-slate-50 border-b">
-            <DialogTitle className="text-xl font-bold flex items-center gap-2">
-              <ClipboardCheck className="w-5 h-5 text-blue-600" />
+        <DialogContent className="w-[95vw] sm:max-w-lg max-h-[92vh] flex flex-col p-0 overflow-hidden rounded-xl bg-card border border-border">
+          <DialogHeader className="p-4 sm:p-6 bg-muted/40 border-b border-border shrink-0">
+            <DialogTitle className="text-lg sm:text-xl font-bold flex items-center gap-2 text-foreground">
+              <ClipboardCheck className="w-5 h-5 text-sidebar-primary" />
               Quality Control Inspection
             </DialogTitle>
           </DialogHeader>
 
-          <div className="flex-1 overflow-y-auto p-6 space-y-6">
-            <div className="bg-blue-50/50 p-4 rounded-lg border border-blue-100 grid grid-cols-2 gap-4">
+          <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+            <div className="bg-sidebar-primary/10 p-4 rounded-lg border border-border grid grid-cols-2 gap-4">
               <div>
-                <dt className="text-[10px] font-bold text-blue-600 uppercase tracking-wider">Indent No.</dt>
-                <dd className="text-sm font-semibold text-slate-900">{selectedRecord?.data?.indentNumber || "-"}</dd>
+                <dt className="text-[10px] font-bold text-sidebar-primary uppercase tracking-wider">Indent No.</dt>
+                <dd className="text-sm font-semibold text-foreground">{selectedRecord?.data?.indentNumber || "-"}</dd>
               </div>
               <div>
-                <dt className="text-[10px] font-bold text-blue-600 uppercase tracking-wider">Vendor</dt>
-                <dd className="text-sm font-semibold text-slate-900 truncate">{selectedRecord?.data?.vendorName || "-"}</dd>
+                <dt className="text-[10px] font-bold text-sidebar-primary uppercase tracking-wider">Vendor</dt>
+                <dd className="text-sm font-semibold text-foreground truncate">{selectedRecord?.data?.vendorName || "-"}</dd>
               </div>
               <div>
-                <dt className="text-[10px] font-bold text-blue-600 uppercase tracking-wider">Item</dt>
-                <dd className="text-sm font-semibold text-slate-900 truncate">{selectedRecord?.data?.itemName || "-"}</dd>
+                <dt className="text-[10px] font-bold text-sidebar-primary uppercase tracking-wider">Item</dt>
+                <dd className="text-sm font-semibold text-foreground truncate">{selectedRecord?.data?.itemName || "-"}</dd>
               </div>
               <div>
-                <dt className="text-[10px] font-bold text-blue-600 uppercase tracking-wider">Received Qty</dt>
-                <dd className="text-sm font-semibold text-slate-900">{selectedRecord?.data?.receivedQty || "0"} units</dd>
+                <dt className="text-[10px] font-bold text-sidebar-primary uppercase tracking-wider">Received Qty</dt>
+                <dd className="text-sm font-semibold text-foreground">{selectedRecord?.data?.receivedQty || "0"} units</dd>
               </div>
             </div>
 
-            <form onSubmit={handleSubmit} id="qc-form" className="space-y-6">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <form onSubmit={handleSubmit} id="qc-form" className="space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label className="text-xs font-bold text-slate-700">Machine Working Condition *</Label>
+                  <Label className="text-xs font-bold text-foreground">Machine Working Condition *</Label>
                   <Select
                     value={formData.workingCondition}
-                    onValueChange={(v) => setFormData({
-                      ...formData,
-                      workingCondition: v,
-                      approvedQty: v === "Rejected" ? "" : formData.approvedQty,
-                      checklistSelected: v === "Rejected" ? [] : formData.checklistSelected,
-                      srnEntries: v === "Rejected" ? [] : formData.srnEntries,
-                      rejectType: (v === "Passed" || v === "Passed but Concern" || v === "Passed but quality concern") ? "" : formData.rejectType,
-                      partName: (v === "Passed" || v === "Passed but Concern" || v === "Passed but quality concern") ? "" : formData.partName,
-                      rejectQty: (v === "Passed" || v === "Passed but Concern" || v === "Passed but quality concern") ? "" : formData.rejectQty,
-                      rejectSrnEntries: (v === "Passed" || v === "Passed but Concern" || v === "Passed but quality concern") ? [] : formData.rejectSrnEntries,
-                    })}
+                    onValueChange={(v) =>
+                      setFormData({
+                        ...formData,
+                        workingCondition: v,
+                        approvedQty: v === "Rejected" ? "" : formData.approvedQty,
+                        checklistSelected: v === "Rejected" ? [] : formData.checklistSelected,
+                        srnEntries: v === "Rejected" ? [] : formData.srnEntries,
+                        rejectType: v === "Passed" || v === "Passed but Concern" || v === "Passed but quality concern" ? "" : formData.rejectType,
+                        partName: v === "Passed" || v === "Passed but Concern" || v === "Passed but quality concern" ? "" : formData.partName,
+                        rejectQty: v === "Passed" || v === "Passed but Concern" || v === "Passed but quality concern" ? "" : formData.rejectQty,
+                        rejectSrnEntries: v === "Passed" || v === "Passed but Concern" || v === "Passed but quality concern" ? [] : formData.rejectSrnEntries,
+                      })
+                    }
                   >
-                    <SelectTrigger className="bg-white border-slate-200 rounded-lg shadow-sm h-10">
+                    <SelectTrigger className="bg-card border-input h-10">
                       <SelectValue placeholder="Select Option" />
                     </SelectTrigger>
                     <SelectContent>
@@ -844,10 +789,10 @@ export default function MaterialTesting() {
                 </div>
 
                 <div className="space-y-2">
-                  <Label className="text-xs font-bold text-slate-700">QC Date *</Label>
+                  <Label className="text-xs font-bold text-foreground">QC Date *</Label>
                   <Input
                     type="date"
-                    className="bg-white border-slate-200 rounded-lg shadow-sm h-10"
+                    className="bg-card border-input h-10"
                     value={formData.qcDate}
                     onChange={(e) => setFormData({ ...formData, qcDate: e.target.value })}
                     required
@@ -855,13 +800,15 @@ export default function MaterialTesting() {
                 </div>
 
                 <div className="space-y-2">
-                  <Label className="text-xs font-bold text-slate-700">Checked By</Label>
+                  <Label className="text-xs font-bold text-foreground">Checked By</Label>
                   <Select value={formData.qcBy} onValueChange={(v) => setFormData({ ...formData, qcBy: v })}>
-                    <SelectTrigger className="bg-white border-slate-200 rounded-lg shadow-sm h-10">
+                    <SelectTrigger className="bg-card border-input h-10">
                       <SelectValue placeholder="Select engineer" />
                     </SelectTrigger>
                     <SelectContent>
-                      {qcEngineerList.map((n) => <SelectItem key={n} value={n}>{n}</SelectItem>)}
+                      {qcEngineerList.map((n) => (
+                        <SelectItem key={n} value={n}>{n}</SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
@@ -869,12 +816,12 @@ export default function MaterialTesting() {
                 {(formData.workingCondition === "Passed" || formData.workingCondition === "Passed but Concern" || formData.workingCondition === "Passed but quality concern") && (
                   <>
                     <div className="space-y-2">
-                      <Label className="text-xs font-bold text-slate-700 font-medium">Approved Qty *</Label>
+                      <Label className="text-xs font-bold text-foreground">Approved Qty *</Label>
                       <Input
                         type="number"
                         min="1"
                         max={selectedRecord?.data?.pendingQty || 999}
-                        className="bg-white border-slate-200 rounded-lg shadow-sm h-10"
+                        className="bg-card border-input h-10"
                         placeholder={`Pending: ${selectedRecord?.data?.pendingQty || "0"}`}
                         value={formData.approvedQty}
                         onChange={(e) => {
@@ -893,8 +840,8 @@ export default function MaterialTesting() {
                     </div>
 
                     <div className="space-y-2 col-span-full">
-                      <Label className="text-xs font-bold text-slate-700">Checklist *</Label>
-                      <div className="grid grid-cols-1 gap-3 bg-slate-50 p-4 rounded-xl border border-slate-200 max-h-[160px] overflow-y-auto">
+                      <Label className="text-xs font-bold text-foreground">Checklist *</Label>
+                      <div className="grid grid-cols-1 gap-3 bg-muted/40 p-4 rounded-xl border border-border max-h-[160px] overflow-y-auto">
                         {checklistList.map((item) => {
                           const isChecked = formData.checklistSelected.includes(item);
                           return (
@@ -902,7 +849,7 @@ export default function MaterialTesting() {
                               <input
                                 type="checkbox"
                                 id={`checklist-${item}`}
-                                className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                                className="mt-1 h-4 w-4 rounded border-input text-sidebar-primary focus:ring-ring cursor-pointer"
                                 checked={isChecked}
                                 onChange={() => {
                                   setFormData((prev) => {
@@ -913,10 +860,7 @@ export default function MaterialTesting() {
                                   });
                                 }}
                               />
-                              <Label
-                                htmlFor={`checklist-${item}`}
-                                className="text-xs font-medium text-slate-700 cursor-pointer leading-normal"
-                              >
+                              <Label htmlFor={`checklist-${item}`} className="text-xs font-medium text-foreground cursor-pointer leading-normal">
                                 {item}
                               </Label>
                             </div>
@@ -930,23 +874,25 @@ export default function MaterialTesting() {
                 {formData.workingCondition === "Rejected" && (
                   <>
                     <div className="space-y-2">
-                      <Label className="text-xs font-bold text-slate-700">Reject Type *</Label>
+                      <Label className="text-xs font-bold text-foreground">Reject Type *</Label>
                       <Select value={formData.rejectType} onValueChange={(v) => setFormData({ ...formData, rejectType: v })}>
-                        <SelectTrigger className="bg-white border-slate-200 rounded-lg shadow-sm h-10">
+                        <SelectTrigger className="bg-card border-input h-10">
                           <SelectValue placeholder="Select type" />
                         </SelectTrigger>
                         <SelectContent>
-                          {rejectTypeList.map((r) => <SelectItem key={r} value={r}>{r}</SelectItem>)}
+                          {rejectTypeList.map((r) => (
+                            <SelectItem key={r} value={r}>{r}</SelectItem>
+                          ))}
                         </SelectContent>
                       </Select>
                     </div>
 
                     <div className="space-y-2">
-                      <Label className="text-xs font-bold text-slate-700">Part-Name *</Label>
+                      <Label className="text-xs font-bold text-foreground">Part-Name *</Label>
                       <Input
                         type="text"
                         placeholder="Enter part name"
-                        className="bg-white border-slate-200 rounded-lg shadow-sm h-10"
+                        className="bg-card border-input h-10"
                         value={formData.partName}
                         onChange={(e) => setFormData({ ...formData, partName: e.target.value })}
                         required
@@ -954,12 +900,12 @@ export default function MaterialTesting() {
                     </div>
 
                     <div className="space-y-2">
-                      <Label className="text-xs font-bold text-slate-700">Reject Qty *</Label>
+                      <Label className="text-xs font-bold text-foreground">Reject Qty *</Label>
                       <Input
                         type="number"
                         min="1"
                         max={selectedRecord?.data?.pendingQty || 999}
-                        className="bg-white border-slate-200 rounded-lg shadow-sm h-10"
+                        className="bg-card border-input h-10"
                         placeholder={`Pending: ${selectedRecord?.data?.pendingQty || "0"}`}
                         value={formData.rejectQty}
                         onChange={(e) => {
@@ -981,18 +927,18 @@ export default function MaterialTesting() {
               </div>
 
               {(formData.workingCondition === "Passed" || formData.workingCondition === "Passed but Concern" || formData.workingCondition === "Passed but quality concern") && formData.srnEntries.length > 0 && (
-                <div className="bg-slate-50 border border-slate-200 rounded-xl overflow-hidden shadow-sm">
-                  <div className="px-4 py-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
-                    <h3 className="text-sm font-bold text-slate-800">Approved-Qty with S No. and Img</h3>
-                    <span className="text-xs bg-white text-slate-600 px-2 py-0.5 rounded-full border border-slate-200 font-medium">
+                <div className="bg-muted/30 border border-border rounded-xl overflow-hidden">
+                  <div className="px-4 py-3 bg-muted border-b border-border flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-foreground">Approved-Qty with S No. and Img</h3>
+                    <span className="text-xs bg-card text-muted-foreground px-2 py-0.5 rounded-full border border-border font-medium">
                       {formData.srnEntries.length} Items Pending
                     </span>
                   </div>
-                  <div className="p-4 space-y-3 max-h-[300px] overflow-y-auto">
+                  <div className="p-3 sm:p-4 space-y-3 max-h-[300px] overflow-y-auto">
                     {formData.srnEntries.map((entry, idx) => (
-                      <div key={entry.serialNo} className="grid grid-cols-12 gap-3 items-center bg-white p-3 rounded-lg border border-slate-100 group">
-                        <div className="col-span-1 text-xs font-bold text-slate-400">#{entry.serialNo}</div>
-                        <div className="col-span-5 relative">
+                      <div key={entry.serialNo} className="grid grid-cols-1 sm:grid-cols-12 gap-2 sm:gap-3 items-center bg-card p-3 rounded-lg border border-border">
+                        <div className="sm:col-span-1 text-xs font-bold text-muted-foreground">#{entry.serialNo}</div>
+                        <div className="sm:col-span-5 relative">
                           <SearchableSrnDropdown
                             value={entry.srn}
                             onChange={(val) => {
@@ -1004,8 +950,8 @@ export default function MaterialTesting() {
                             placeholder="Select/Search SRN"
                           />
                         </div>
-                        <div className="col-span-6 flex items-center gap-2">
-                          <div className="flex-1">
+                        <div className="sm:col-span-6 flex items-center gap-2">
+                          <div className="flex-1 min-w-0">
                             <input
                               type="file"
                               accept="image/*"
@@ -1020,14 +966,16 @@ export default function MaterialTesting() {
                             />
                             <label
                               htmlFor={`srn-image-${idx}`}
-                              className={`flex items-center justify-center gap-2 px-3 py-1.5 border rounded-lg cursor-pointer transition-all h-9 text-xs font-medium ${entry.image
+                              className={cn(
+                                "flex items-center justify-center gap-2 px-3 py-1.5 border rounded-lg cursor-pointer transition-all h-9 text-xs font-medium",
+                                entry.image
                                   ? "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
-                                  : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
-                                }`}
+                                  : "bg-card border-input text-foreground hover:bg-accent"
+                              )}
                             >
                               {entry.image ? (
                                 <>
-                                  <FileText className="w-3.5 h-3.5" />
+                                  <FileText className="w-3.5 h-3.5 shrink-0" />
                                   <span className="truncate max-w-[120px]">{entry.image.name}</span>
                                 </>
                               ) : (
@@ -1040,7 +988,7 @@ export default function MaterialTesting() {
                               type="button"
                               variant="ghost"
                               size="icon"
-                              className="h-8 w-8 text-slate-400 hover:text-red-500 hover:bg-red-50 transition-colors"
+                              className="h-8 w-8 text-muted-foreground hover:text-red-500 hover:bg-red-50"
                               onClick={() => {
                                 const updated = [...formData.srnEntries];
                                 updated[idx] = { ...updated[idx], image: null };
@@ -1058,18 +1006,18 @@ export default function MaterialTesting() {
               )}
 
               {formData.workingCondition === "Rejected" && formData.rejectSrnEntries.length > 0 && (
-                <div className="bg-red-50/30 border border-red-200 rounded-xl overflow-hidden shadow-sm">
+                <div className="bg-red-50/30 border border-red-200 rounded-xl overflow-hidden">
                   <div className="px-4 py-3 bg-red-50/80 border-b border-red-100 flex items-center justify-between">
                     <h3 className="text-sm font-bold text-red-800">Rejected-Qty with S No. and Img</h3>
-                    <span className="text-xs bg-white text-red-600 px-2 py-0.5 rounded-full border border-red-200 font-medium">
+                    <span className="text-xs bg-card text-red-600 px-2 py-0.5 rounded-full border border-red-200 font-medium">
                       {formData.rejectSrnEntries.length} Items Pending
                     </span>
                   </div>
-                  <div className="p-4 space-y-3 max-h-[300px] overflow-y-auto">
+                  <div className="p-3 sm:p-4 space-y-3 max-h-[300px] overflow-y-auto">
                     {formData.rejectSrnEntries.map((entry, idx) => (
-                      <div key={entry.serialNo} className="grid grid-cols-12 gap-3 items-center bg-white p-3 rounded-lg border border-slate-100 group">
-                        <div className="col-span-1 text-xs font-bold text-slate-400">#{entry.serialNo}</div>
-                        <div className="col-span-5 relative">
+                      <div key={entry.serialNo} className="grid grid-cols-1 sm:grid-cols-12 gap-2 sm:gap-3 items-center bg-card p-3 rounded-lg border border-border">
+                        <div className="sm:col-span-1 text-xs font-bold text-muted-foreground">#{entry.serialNo}</div>
+                        <div className="sm:col-span-5 relative">
                           <SearchableSrnDropdown
                             value={entry.srn}
                             onChange={(val) => {
@@ -1081,8 +1029,8 @@ export default function MaterialTesting() {
                             placeholder="Select/Search SRN"
                           />
                         </div>
-                        <div className="col-span-6 flex items-center gap-2">
-                          <div className="flex-1">
+                        <div className="sm:col-span-6 flex items-center gap-2">
+                          <div className="flex-1 min-w-0">
                             <input
                               type="file"
                               accept="image/*"
@@ -1097,14 +1045,16 @@ export default function MaterialTesting() {
                             />
                             <label
                               htmlFor={`reject-srn-image-${idx}`}
-                              className={`flex items-center justify-center gap-2 px-3 py-1.5 border rounded-lg cursor-pointer transition-all h-9 text-xs font-medium ${entry.image
+                              className={cn(
+                                "flex items-center justify-center gap-2 px-3 py-1.5 border rounded-lg cursor-pointer transition-all h-9 text-xs font-medium",
+                                entry.image
                                   ? "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
-                                  : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
-                                }`}
+                                  : "bg-card border-input text-foreground hover:bg-accent"
+                              )}
                             >
                               {entry.image ? (
                                 <>
-                                  <FileText className="w-3.5 h-3.5" />
+                                  <FileText className="w-3.5 h-3.5 shrink-0" />
                                   <span className="truncate max-w-[120px]">{entry.image.name}</span>
                                 </>
                               ) : (
@@ -1117,7 +1067,7 @@ export default function MaterialTesting() {
                               type="button"
                               variant="ghost"
                               size="icon"
-                              className="h-8 w-8 text-slate-400 hover:text-red-500 hover:bg-red-50 transition-colors"
+                              className="h-8 w-8 text-muted-foreground hover:text-red-500 hover:bg-red-50"
                               onClick={() => {
                                 const updated = [...formData.rejectSrnEntries];
                                 updated[idx] = { ...updated[idx], image: null };
@@ -1135,11 +1085,11 @@ export default function MaterialTesting() {
               )}
 
               <div className="space-y-2">
-                <Label className="text-xs font-bold text-slate-700 font-medium">
+                <Label className="text-xs font-bold text-foreground">
                   {formData.workingCondition === "Passed but Concern" || formData.workingCondition === "Passed but quality concern" ? "Concern Issue" : "Remarks"}
                 </Label>
                 <textarea
-                  className="w-full px-4 py-3 bg-white border border-slate-200 rounded-xl resize-none text-sm focus:ring-blue-500 h-24"
+                  className="w-full px-4 py-3 bg-card border border-input rounded-xl resize-none text-sm focus:outline-none focus:ring-1 focus:ring-ring h-24"
                   rows={3}
                   placeholder={formData.workingCondition === "Passed but Concern" || formData.workingCondition === "Passed but quality concern" ? "Concern Issue..." : "Remarks..."}
                   value={formData.remarks}
@@ -1149,20 +1099,15 @@ export default function MaterialTesting() {
             </form>
           </div>
 
-          <DialogFooter className="p-6 bg-slate-50 border-t flex items-center justify-between sm:justify-between w-full">
-            <Button
-              variant="outline"
-              onClick={() => setOpen(false)}
-              disabled={isSubmitting}
-              className="px-8 border-slate-200 rounded-lg bg-white"
-            >
+          <DialogFooter className="p-4 sm:p-5 bg-muted/40 border-t border-border flex items-center justify-between sm:justify-between w-full shrink-0 gap-2">
+            <Button variant="outline" onClick={() => setOpen(false)} disabled={isSubmitting}>
               Cancel
             </Button>
             <Button
               onClick={handleSubmit}
               disabled={!isFormValid || isSubmitting}
               form="qc-form"
-              className="px-10 bg-blue-600 hover:bg-blue-700 rounded-lg shadow-md transition-all active:scale-95"
+              className="bg-sidebar-primary hover:bg-sidebar-primary/90 text-sidebar-primary-foreground font-semibold px-6"
             >
               {isSubmitting ? (
                 <>
@@ -1178,75 +1123,76 @@ export default function MaterialTesting() {
       </Dialog>
 
       <Dialog open={historyDialogOpen} onOpenChange={setHistoryDialogOpen}>
-        <DialogContent className="max-w-md max-h-[85vh] flex flex-col p-0 overflow-hidden rounded-xl bg-white">
-          <DialogHeader className="p-6 bg-slate-50 border-b">
-            <DialogTitle className="text-lg font-bold flex items-center gap-2">
-              <ClipboardCheck className="w-5 h-5 text-blue-600" />
+        <DialogContent className="w-[95vw] sm:max-w-md max-h-[85vh] flex flex-col p-0 overflow-hidden rounded-xl bg-card border border-border">
+          <DialogHeader className="p-4 sm:p-6 bg-muted/40 border-b border-border shrink-0">
+            <DialogTitle className="text-lg font-bold flex items-center gap-2 text-foreground">
+              <ClipboardCheck className="w-5 h-5 text-sidebar-primary" />
               Inspection Details
             </DialogTitle>
           </DialogHeader>
 
-          <div className="flex-1 overflow-y-auto p-6 space-y-5">
-            <div className="grid grid-cols-2 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-100">
+          <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+            <div className="grid grid-cols-2 gap-4 bg-muted/40 p-4 rounded-xl border border-border">
               <div>
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Indent No</span>
-                <span className="text-xs font-bold text-slate-800">{selectedHistoryRecord?.data?.indentNumber || "-"}</span>
+                <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider block">Indent No</span>
+                <span className="text-xs font-bold text-foreground">{selectedHistoryRecord?.data?.indentNumber || "-"}</span>
               </div>
               <div>
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Lift No</span>
-                <span className="text-xs font-bold text-slate-800">{selectedHistoryRecord?.data?.liftNo || "-"}</span>
+                <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider block">Lift No</span>
+                <span className="text-xs font-bold text-foreground">{selectedHistoryRecord?.data?.liftNo || "-"}</span>
               </div>
               <div>
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">QC Date</span>
-                <span className="text-xs font-medium text-slate-800">{selectedHistoryRecord?.data?.qcDate || "-"}</span>
+                <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider block">QC Date</span>
+                <span className="text-xs font-medium text-foreground">{formatDateTimeDash(selectedHistoryRecord?.data?.qcDate)}</span>
               </div>
               <div>
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Checked By</span>
-                <span className="text-xs font-medium text-slate-800">{selectedHistoryRecord?.data?.qcBy || "-"}</span>
+                <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider block">Checked By</span>
+                <span className="text-xs font-medium text-foreground">{selectedHistoryRecord?.data?.qcBy || "-"}</span>
               </div>
             </div>
 
             <div className="space-y-2">
-              <h4 className="text-xs font-bold text-slate-500 uppercase tracking-wider">QC Checklist</h4>
+              <h4 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">QC Checklist</h4>
               {selectedHistoryRecord?.data?.checklist && selectedHistoryRecord.data.checklist !== "-" ? (
                 <div className="flex flex-wrap gap-1.5">
                   {selectedHistoryRecord.data.checklist.split(",").map((item: string, i: number) => (
-                    <span key={i} className="text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-100 px-2.5 py-1 rounded-full">
+                    <span key={i} className="text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-1 rounded-full">
                       ✓ {item.trim()}
                     </span>
                   ))}
                 </div>
               ) : (
-                <span className="text-xs text-slate-400 italic">No checklist recorded</span>
+                <span className="text-xs text-muted-foreground italic">No checklist recorded</span>
               )}
             </div>
 
             <div className="space-y-2">
-              <h4 className="text-xs font-bold text-slate-500 uppercase tracking-wider">Serial Numbers & Photos</h4>
+              <h4 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">Serial Numbers & Photos</h4>
               <div className="space-y-2 max-h-[250px] overflow-y-auto pr-1">
                 {selectedHistoryRecord?.data?.serialNo && selectedHistoryRecord.data.serialNo !== "-" ? (
                   (() => {
-                    const serials = String(selectedHistoryRecord.data.serialNo).split(",").map(s => s.trim()).filter(Boolean);
-                    const images = selectedHistoryRecord?.data?.image && selectedHistoryRecord.data.image !== "-"
-                      ? String(selectedHistoryRecord.data.image).split(",").map(i => i.trim()).filter(Boolean)
-                      : [];
+                    const serials = String(selectedHistoryRecord.data.serialNo).split(",").map((s) => s.trim()).filter(Boolean);
+                    const images =
+                      selectedHistoryRecord?.data?.image && selectedHistoryRecord.data.image !== "-"
+                        ? String(selectedHistoryRecord.data.image).split(",").map((i) => i.trim()).filter(Boolean)
+                        : [];
                     return serials.map((serial, idx) => {
                       const imageUrl = images[idx] || "";
                       return (
-                        <div key={idx} className="flex items-center justify-between p-2.5 bg-slate-50 border border-slate-100 rounded-lg">
-                          <span className="text-xs font-semibold text-slate-400">#{idx + 1}</span>
+                        <div key={idx} className="flex items-center justify-between p-2.5 bg-muted/40 border border-border rounded-lg">
+                          <span className="text-xs font-semibold text-muted-foreground">#{idx + 1}</span>
                           {imageUrl ? (
                             <a
                               href={imageUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-xs font-semibold text-blue-600 hover:underline flex items-center gap-1.5 bg-white px-2.5 py-1 rounded border border-slate-200 shadow-sm transition-all hover:bg-slate-50"
+                              className="text-xs font-semibold text-sidebar-primary hover:underline flex items-center gap-1.5 bg-card px-2.5 py-1 rounded border border-border"
                             >
-                              <FileText className="w-3.5 h-3.5 text-blue-500" />
+                              <FileText className="w-3.5 h-3.5" />
                               {serial}
                             </a>
                           ) : (
-                            <span className="text-xs text-slate-600 font-medium bg-white px-2.5 py-1 rounded border border-slate-200">
+                            <span className="text-xs text-foreground font-medium bg-card px-2.5 py-1 rounded border border-border">
                               {serial}
                             </span>
                           )}
@@ -1255,13 +1201,13 @@ export default function MaterialTesting() {
                     });
                   })()
                 ) : (
-                  <span className="text-xs text-slate-400 italic">No serial numbers recorded</span>
+                  <span className="text-xs text-muted-foreground italic">No serial numbers recorded</span>
                 )}
               </div>
             </div>
           </div>
 
-          <DialogFooter className="p-4 bg-slate-50 border-t flex justify-end">
+          <DialogFooter className="p-4 bg-muted/40 border-t border-border flex justify-end shrink-0">
             <Button variant="outline" onClick={() => setHistoryDialogOpen(false)} className="px-5 text-xs">
               Close
             </Button>

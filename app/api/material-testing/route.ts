@@ -4,164 +4,103 @@ import { supabase } from "@/utils/supabase/server";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
 import { canViewPurchaserRecord } from "@/lib/utils";
 
-// Same lazy-history pattern as Tally Entry: `view=pending` (default) only builds
-// Pending + a cheap `historyCount`; `view=history` is only requested once the user
-// opens that tab, and returns at most `limit` (100 default, 200 once searched) rows,
-// filtered server-side.
+function escapeLike(value: string) {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+function mapRpcRow(r: any) {
+  return {
+    id: r.id,
+    rowIndex: r.liftNo,
+    status: r.status,
+    data: {
+      indentNumber: r.indentNumber || "",
+      liftNo: r.liftNo || "",
+      category: r.category || "-",
+      itemName: r.itemName || "-",
+      quantity: r.receivedQty ?? "0",
+      receivedQty: r.receivedQty ?? "0",
+      warehouse: r.warehouse || "-",
+      vendorName: r.vendorName || "-",
+      poNumber: r.poNumber || "-",
+      invoiceNumber: r.invoiceNumber || "-",
+      invoiceDate: r.invoiceDate || "-",
+      basicValue: r.basicValue ?? "-",
+      totalWithTax: r.totalWithTax ?? "-",
+      plan7: r.plan7 || "",
+      actual7: r.actual7 || "",
+      qcDate: r.qcDate || "",
+      qcBy: r.qcBy || "",
+      approvedQty: r.approvedQty || 0,
+      rejectedQty: r.rejectedQty || 0,
+      rejectedRepairQty: r.rejectedRepairQty || 0,
+      rejectedReturnQty: r.rejectedReturnQty || 0,
+      totalApproved: r.approvedQty || 0,
+      totalRejected: r.rejectedQty || 0,
+      pendingQty: r.pendingQty ?? 0,
+      damageQty: r.damageQty ?? "0",
+      damageReason: r.damageReason || "-",
+      damageImage: r.damageImage || "",
+      workingCondition: r.workingCondition || "",
+      checklist: (r.checklist || []).join(", "),
+      serialNo: (r.serialNumbers || []).join(", "),
+      image: (r.images || []).join(" , "),
+      rejectType: r.rejectType || "",
+      partName: r.partName || "",
+      remarks: r.remarks || "",
+      purchaser: r.purchaser || null,
+    },
+  };
+}
+
+// Server-paginated via pfms_material_testing_page / pfms_material_testing_counts RPCs.
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
-    const view = searchParams.get("view") === "history" ? "history" : "pending";
-    const page = Math.max(0, parseInt(searchParams.get("page") || "0", 10) || 0);
-    const search = (searchParams.get("search") || "").toLowerCase().trim();
-    const limit = search ? 200 : 100;
+    const tabParam = searchParams.get("tab") === "history" ? "history" : "pending";
+    const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10) || 1);
+    const pageSize = Math.min(200, Math.max(1, parseInt(searchParams.get("pageSize") || "25", 10) || 25));
+    const search = (searchParams.get("search") || "").trim();
+    const escapedSearch = search ? escapeLike(search) : "";
+    const location = searchParams.get("location") || "All";
     const role = searchParams.get("role");
-    const records = searchParams.get("records");
+    const records = searchParams.get("records") || "ALL";
 
-    // Fetch all records from material-testing
-    const { data: testings, error: testingError } = await supabase
-      .from("pfms_material-testing")
-      .select(`
-        *,
-        lift:pfms_lift!inner (
-          liftNo,
-          indent:pfms_indent_generation!inner (
-            indentNo,
-            itemName,
-            category,
-            warehouseLocation,
-            purchaser,
-            negotiation:pfms_negotiation (
-              selectedVendorName
-            ),
-            poEntry:"pfms_po-entry" (
-              poNumber,
-              basicValue,
-              totalWithTax
-            )
-          ),
-          materialReceived:"pfms_material-received" (
-            invoiceNumber,
-            invoiceDate,
-            receivedQty,
-            damagedQty,
-            damageReason,
-            damageImage,
-            plannedMaterialTesting,
-            timestamp
-          )
-        )
-      `) as any;
+    const [countsRes, pageRes] = await Promise.all([
+      supabase.rpc("pfms_material_testing_counts", {
+        p_role: role,
+        p_access: records,
+        p_location: location,
+        p_search: escapedSearch || null,
+      }),
+      supabase.rpc("pfms_material_testing_page", {
+        p_tab: tabParam === "history" ? "completed" : "pending",
+        p_role: role,
+        p_access: records,
+        p_location: location,
+        p_search: escapedSearch || null,
+        p_limit: pageSize,
+        p_offset: (page - 1) * pageSize,
+      }),
+    ]);
 
-    if (testingError) throw testingError;
+    if (countsRes.error) throw countsRes.error;
+    if (pageRes.error) throw pageRes.error;
 
-    const pending = [];
-    const history = [];
-    let historyCount = 0;
-
-    for (const testing of (testings || [])) {
-      const lift = testing.lift || {};
-      const indent = lift.indent || {};
-      const negotiation = Array.isArray(indent.negotiation) ? (indent.negotiation[0] || {}) : (indent.negotiation || {});
-      const poEntry = Array.isArray(indent.poEntry) ? (indent.poEntry[0] || {}) : (indent.poEntry || {});
-      const matRecd = Array.isArray(lift.materialReceived) ? (lift.materialReceived[0] || {}) : (lift.materialReceived || {});
-
-      const pendingQty = testing.pendingQty !== null && testing.pendingQty !== undefined 
-        ? testing.pendingQty 
-        : (parseFloat(matRecd.receivedQty) || 0);
-
-      const itemData = {
-        indentNumber: indent.indentNo || "",
-        liftNo: lift.liftNo || "",
-        category: indent.category || "-",
-        itemName: indent.itemName || "-",
-        quantity: matRecd.receivedQty || "0",
-        receivedQty: matRecd.receivedQty || "0",
-        warehouse: indent.warehouseLocation || "-",
-        vendorName: negotiation.selectedVendorName || "-",
-        poNumber: poEntry.poNumber || "-",
-        invoiceNumber: matRecd.invoiceNumber || "-",
-        invoiceDate: matRecd.invoiceDate || "-",
-        basicValue: poEntry.basicValue || "-",
-        totalWithTax: poEntry.totalWithTax || "-",
-        plan7: matRecd.plannedMaterialTesting || "",
-        actual7: testing.qcDate || testing.timestamp || "",
-        qcDate: testing.qcDate || "",
-        qcBy: testing.qcBy || "",
-        approvedQty: testing.approvedQty || 0,
-        rejectedQty: testing.rejectedQty || 0,
-        rejectedRepairQty: testing.rejectedRepairQty || 0,
-        rejectedReturnQty: testing.rejectedReturnQty || 0,
-        totalApproved: testing.approvedQty || 0,
-        totalRejected: testing.rejectedQty || 0,
-        pendingQty: pendingQty,
-        damageQty: matRecd.damagedQty || "0",
-        damageReason: matRecd.damageReason || "-",
-        damageImage: matRecd.damageImage || "",
-        workingCondition: testing.workingCondition || "",
-        checklist: (testing.checklist || []).join(", "),
-        serialNo: (testing.serialNumbers || []).join(", "),
-        image: (testing.images || []).join(" , "),
-        rejectType: testing.rejectType || "",
-        partName: testing.partName || "",
-        remarks: testing.remarks || "",
-        purchaser: indent.purchaser || null,
-      };
-
-      if (!canViewPurchaserRecord(itemData.purchaser, records, role)) continue;
-
-      const mappedRecord = {
-        id: lift.liftNo,
-        rowIndex: lift.liftNo,
-        status: pendingQty > 0 ? "pending" : "completed",
-        data: itemData,
-      };
-
-      if (pendingQty > 0) {
-        pending.push(mappedRecord);
-      } else if (view === "history") {
-        history.push(mappedRecord);
-      } else {
-        historyCount++;
-      }
-    }
-
-    // Fetch cancellations
-    const { data: cancelledList } = await supabase
-      .from("pfms_order-cancellation")
-      .select("indentNo");
-    const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-    const filteredPending = pending.filter((row: any) => !cancelledNos.has(row.data.indentNumber));
-
-    if (view === "pending") {
-      return NextResponse.json({
-        success: true,
-        pending: filteredPending,
-        historyCount,
-      });
-    }
-
-    const filteredHistory = search
-      ? history.filter((row: any) =>
-          row.data.indentNumber?.toLowerCase().includes(search) ||
-          row.data.itemName?.toLowerCase().includes(search) ||
-          row.data.vendorName?.toLowerCase().includes(search) ||
-          String(row.data.poNumber || "").toLowerCase().includes(search) ||
-          String(row.data.invoiceNumber || "").toLowerCase().includes(search)
-        )
-      : history;
-
-    const totalCount = filteredHistory.length;
-    const pageStart = page * limit;
-    const pagedHistory = filteredHistory.slice(pageStart, pageStart + limit);
+    const countsRow = Array.isArray(countsRes.data) ? countsRes.data[0] : countsRes.data;
+    const pendingCount = Number(countsRow?.pending_count || 0);
+    const historyCount = Number(countsRow?.history_count || 0);
+    const rows = (pageRes.data || [])
+      .map(mapRpcRow)
+      .filter((row: any) => canViewPurchaserRecord(row.data.purchaser, records, role));
 
     return NextResponse.json({
       success: true,
-      history: pagedHistory,
-      totalCount,
+      data: rows,
+      totalCount: tabParam === "history" ? historyCount : pendingCount,
+      pendingCount,
+      historyCount,
     });
-
   } catch (error: any) {
     console.error("Error in material-testing GET:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });

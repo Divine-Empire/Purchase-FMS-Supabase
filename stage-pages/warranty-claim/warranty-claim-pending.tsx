@@ -2,124 +2,120 @@
 
 import React from "react";
 import { Button } from "@/components/ui/button";
-import { isWarrantyExpiringSoon } from "@/lib/utils";
-
-// --- Optimized Row Component ---
-const RecordRow = React.memo(({ rec, columns, onAction, isHistory = false, renderCell, isCritical = false }: any) => {
-  const rowClass = isCritical ? "bg-red-50/70 hover:bg-red-100/70" : "even:bg-slate-50/30 hover:bg-indigo-50/20";
-  const stickyClass = isCritical ? "bg-red-50/70 group-hover:bg-red-100/70 border-b border-slate-100" : "bg-white group-hover:bg-indigo-50/20 border-b border-slate-100";
-
-  return (
-    <tr className={`group transition-colors ${rowClass}`}>
-      {!isHistory && (
-        <td className={`sticky left-0 z-20 ${stickyClass} text-center px-4 py-2`}>
-          <Button
-            size="sm"
-            className="bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-all active:scale-95 h-8 px-3 text-[11px] font-semibold"
-            onClick={() => onAction(rec)}
-          >
-            {columns.some((c: any) => c.key === "status") ? "Update" : "Claim"}
-          </Button>
-        </td>
-      )}
-      {columns.map((col: any) => (
-        <td key={col.key} className="border-b border-slate-100 px-4 py-2 text-center text-slate-700 whitespace-nowrap">
-          {renderCell(rec.data, col.key)}
-        </td>
-      ))}
-    </tr>
-  );
-});
-RecordRow.displayName = "RecordRow";
+import { TableCell, TableHead, TableRow } from "@/components/ui/table";
+import { ShieldAlert } from "lucide-react";
+import { cn, isWarrantyExpiringSoon } from "@/lib/utils";
+import PaginatedTable from "@/components/paginated-table";
+import type { ColumnOption } from "@/components/column-selector";
 
 interface WarrantyClaimPendingProps {
-  pending: any[];
-  closurePending: any[];
-  activeTab: "pending" | "closurePending" | "history";
-  PENDING_COLUMNS: readonly { readonly key: string; readonly label: string }[];
-  CLOSURE_PENDING_COLUMNS: readonly { readonly key: string; readonly label: string }[];
+  rows: any[];
+  mode: "pending" | "closurePending";
+  visibleColumns: readonly ColumnOption[];
   renderCell: (data: any, key: string) => React.ReactNode;
   onAction: (record: any) => void;
-  onClosureAction: (record: any) => void;
+  fillHeight?: boolean;
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (size: number) => void;
+  loading?: boolean;
 }
 
 export default function WarrantyClaimPending({
-  pending,
-  closurePending,
-  activeTab,
-  PENDING_COLUMNS,
-  CLOSURE_PENDING_COLUMNS,
+  rows,
+  mode,
+  visibleColumns,
   renderCell,
   onAction,
-  onClosureAction,
+  fillHeight,
+  page,
+  pageSize,
+  totalCount,
+  onPageChange,
+  onPageSizeChange,
+  loading,
 }: WarrantyClaimPendingProps) {
-  if (activeTab === "pending") {
+  if (!loading && rows.length === 0) {
     return (
-      <div className="border rounded-lg overflow-x-auto h-[70vh] relative shadow-sm">
-        <table className="w-full caption-bottom text-sm border-separate border-spacing-0 min-w-max">
-          <thead className="sticky top-0 z-30 bg-slate-900 shadow-xs border-none text-white text-center">
-            <tr className="hover:bg-transparent border-none bg-slate-900 text-white">
-              <th className="sticky left-0 z-40 bg-slate-900 w-[100px] border-b border-slate-800 text-center px-4 py-3 font-bold text-white uppercase text-[11px] tracking-wider">
-                Actions
-              </th>
-              {PENDING_COLUMNS.map((c) => (
-                <th
-                  key={c.key}
-                  className="bg-slate-900 border-b border-slate-800 text-center px-4 py-3 font-bold text-white whitespace-nowrap uppercase text-[11px] tracking-wider"
-                >
-                  {c.label}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody className="bg-white">
-            {pending.map((rec) => (
-              <RecordRow
-                key={rec.id}
-                rec={rec}
-                columns={PENDING_COLUMNS}
-                renderCell={renderCell}
-                isCritical={isWarrantyExpiringSoon(rec.data.warrantyEnd)}
-                onAction={onAction}
-              />
-            ))}
-          </tbody>
-        </table>
+      <div className="h-full flex items-center justify-center rounded-xl border border-border bg-card text-center py-12 text-muted-foreground">
+        <div>
+          <ShieldAlert className="w-10 h-10 mx-auto mb-3 opacity-40" />
+          <p className="text-lg font-medium text-foreground">
+            {mode === "pending" ? "No pending Warranty Claims" : "No pending closures"}
+          </p>
+        </div>
       </div>
     );
   }
 
-  // ActiveTab === "closurePending"
   return (
-    <div className="border rounded-lg overflow-x-auto h-[70vh] relative shadow-sm">
-      <table className="w-full caption-bottom text-sm border-separate border-spacing-0 min-w-max">
-        <thead className="sticky top-0 z-30 bg-slate-900 shadow-xs border-none text-white text-center">
-          <tr className="hover:bg-transparent border-none bg-slate-900 text-white">
-            <th className="sticky left-0 z-40 bg-slate-900 w-[100px] border-b border-slate-800 text-center px-4 py-3 font-bold text-white uppercase text-[11px] tracking-wider">
-              Actions
-            </th>
-            {CLOSURE_PENDING_COLUMNS.map((c) => (
-              <th
-                key={c.key}
-                className="bg-slate-900 border-b border-slate-800 text-center px-4 py-3 font-bold text-white whitespace-nowrap uppercase text-[11px] tracking-wider"
-              >
-                {c.label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody className="bg-white">
-          {closurePending.map((rec) => (
-            <RecordRow
-              key={rec.id}
-              rec={rec}
-              columns={CLOSURE_PENDING_COLUMNS}
-              renderCell={renderCell}
-              onAction={onClosureAction}
-            />
+    <PaginatedTable
+      items={rows}
+      getRowKey={(r) => r.id}
+      recordLabel="records"
+      pageSizeOptions={[25, 50, 100]}
+      fillHeight={fillHeight}
+      server={{
+        page,
+        pageSize,
+        totalCount,
+        onPageChange,
+        onPageSizeChange,
+        loading,
+      }}
+      renderHeader={() => (
+        <TableRow className="bg-accent hover:bg-accent border-none">
+          <TableHead className="sticky top-0 left-0 z-30 bg-accent text-accent-foreground w-[100px] border-b border-border text-center px-4 py-3 font-bold uppercase text-[11px] tracking-wider whitespace-nowrap">
+            Actions
+          </TableHead>
+          {visibleColumns.map((c) => (
+            <TableHead
+              key={c.key}
+              className="sticky top-0 z-20 bg-accent text-accent-foreground border-b border-border text-center px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider"
+            >
+              {c.label}
+            </TableHead>
           ))}
-        </tbody>
-      </table>
-    </div>
+        </TableRow>
+      )}
+      renderRow={(rec) => {
+        const isCritical = mode === "pending" && isWarrantyExpiringSoon(rec.data.warrantyEnd);
+        return (
+          <TableRow
+            className={cn(
+              "transition-colors border-b border-border last:border-0",
+              isCritical
+                ? "bg-red-50 hover:bg-red-100/80"
+                : "odd:bg-card even:bg-muted/30 hover:bg-accent/30"
+            )}
+          >
+            <TableCell
+              className={cn(
+                "sticky left-0 z-10 border-b border-border text-center px-4 py-2 whitespace-nowrap",
+                isCritical ? "bg-red-50" : "bg-card"
+              )}
+            >
+              <Button
+                size="sm"
+                className="bg-sidebar-primary hover:bg-sidebar-primary/90 text-sidebar-primary-foreground shadow-sm h-8 px-3 text-[11px] font-semibold cursor-pointer"
+                onClick={() => onAction(rec)}
+              >
+                {mode === "closurePending" ? "Update" : "Claim"}
+              </Button>
+            </TableCell>
+            {visibleColumns.map((col) => (
+              <TableCell
+                key={col.key}
+                className="border-b border-border px-4 py-2 text-center text-foreground whitespace-nowrap"
+              >
+                {renderCell(rec.data, col.key)}
+              </TableCell>
+            ))}
+          </TableRow>
+        );
+      }}
+    />
   );
 }

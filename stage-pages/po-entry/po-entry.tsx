@@ -1,11 +1,10 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { toast } from "sonner";
 import {
   Dialog,
   DialogContent,
-  DialogHeader,
   DialogTitle,
   DialogFooter,
 } from "@/components/ui/dialog";
@@ -14,13 +13,17 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { FileText, Upload, X, Loader2, ClipboardList, History, Search } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
+  FileText,
+  Upload,
+  X,
+  Loader2,
+  ClipboardList,
+  History,
+  Search,
+  SlidersHorizontal,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import {
   Select,
   SelectContent,
@@ -28,16 +31,53 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { formatDate, parseSheetDate, getFmsTimestamp, cn, sortByIndentNumber } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { invalidateSidebarCounts } from "@/lib/sidebar-events";
 import BackgroundSyncBanner from "@/components/background-sync-banner";
 import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
+import { useDebounce } from "@/hooks/use-debounce";
+import { useColumnVisibility } from "@/hooks/use-column-visibility";
+import { ColumnSelector } from "@/components/column-selector";
 import PoEntryPending from "./po-entry-pending";
 import PoEntryHistory from "./po-entry-history";
 
-const HISTORY_DEFAULT_LIMIT = 100;
-const HISTORY_FILTERED_LIMIT = 200;
+const PENDING_COLUMNS = [
+  { key: "indentNumber", label: "Indent-No" },
+  { key: "planned4", label: "Planned" },
+  { key: "itemName", label: "Item" },
+  { key: "quantity", label: "Qty" },
+  { key: "vendor", label: "Vendor" },
+  { key: "rate", label: "Rate" },
+  { key: "terms", label: "Payment Terms" },
+  { key: "delivery", label: "Exp. Delivery" },
+  { key: "warranty", label: "Warranty" },
+  { key: "attachment", label: "Attachment" },
+  { key: "approvedBy", label: "Approved By" },
+] as const;
+
+const HISTORY_COLUMNS = [
+  { key: "itemDetails", label: "Item Details" },
+  { key: "planned4", label: "Planned" },
+  { key: "actual4", label: "Actual" },
+  { key: "delay", label: "Delay" },
+  { key: "vendorInfo", label: "Vendor Info" },
+  { key: "termsDelivery", label: "Terms & Delivery" },
+  { key: "warrantyQuot", label: "Warranty/Quot." },
+  { key: "approvedBy", label: "Approved By" },
+  { key: "poDetails", label: "PO Details (Incl. HSN)" },
+  { key: "financials", label: "Financials (Incl. GST%)" },
+  { key: "totalAmount", label: "Total Amount" },
+] as const;
+
+const PAYMENT_TERMS_LIST = [
+  { value: "15", label: "15 days" },
+  { value: "30", label: "30 days" },
+  { value: "60", label: "60 days" },
+  { value: "90", label: "90 days" },
+  { value: "advance", label: "Advance" },
+  { value: "PI", label: "PI (Proforma Invoice)" },
+];
 
 export default function Stage5() {
   const { role, records: recordsAccess, user } = useAuth();
@@ -46,9 +86,8 @@ export default function Stage5() {
 
   // Admin-only History edit modal — mirrors the Bulk PO creation form: every indent
   // sharing the clicked record's PO Number opens together, Basic Value/GST% are edited
-  // per item, and Pkg Amount/Pkg GST%/PO Copy are shared across the whole group (same as
-  // at creation time). Editing Basic Value cascades into Update-3-Vendors' rate for that
-  // indent (rate = basicValue / approvedQty) so the two never drift apart again.
+  // per item, and Pkg Amount/Pkg GST%/PO Copy are shared across the whole group. Editing
+  // Basic Value cascades into Update-3-Vendors' rate (rate = basicValue / approvedQty).
   const [openEditModal, setOpenEditModal] = useState(false);
   const [isLoadingEditGroup, setIsLoadingEditGroup] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
@@ -65,20 +104,23 @@ export default function Stage5() {
   const [editGroupPkgAmount, setEditGroupPkgAmount] = useState("");
   const [editGroupPkgGST, setEditGroupPkgGST] = useState("");
   const [editGroupPoCopy, setEditGroupPoCopy] = useState<File | string | null>(null);
+
   const [selectedRecordIds, setSelectedRecordIds] = useState<string[]>([]);
+  const [selectedRecordsMap, setSelectedRecordsMap] = useState<Map<string, any>>(new Map());
   const [activeTab, setActiveTab] = useState<"pending" | "history">("pending");
   const [bulkFormData, setBulkFormData] = useState<Record<string, any>>({});
-  // Pending stays fully loaded (small, bounded by open indents at PO Entry stage) —
-  // History is fetched lazily, only once that tab is opened, and paginated server-side
-  // (100 default, 200 once searched) since it only ever grows over time.
-  const [pendingRaw, setPendingRaw] = useState<any[]>([]);
-  const [historyRecords, setHistoryRecords] = useState<any[]>([]);
+
+  const [pendingRows, setPendingRows] = useState<any[]>([]);
+  const [historyRows, setHistoryRows] = useState<any[]>([]);
+  const [pendingCount, setPendingCount] = useState(0);
   const [historyCount, setHistoryCount] = useState(0);
-  const [historyTotalCount, setHistoryTotalCount] = useState(0);
-  const [historyPage, setHistoryPage] = useState(0);
-  const [poTotalMap, setPoTotalMap] = useState<Map<string, number>>(new Map());
+  const [pendingPage, setPendingPage] = useState(1);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [pendingPageSize, setPendingPageSize] = useState(25);
+  const [historyPageSize, setHistoryPageSize] = useState(25);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
   const [isLoading, setIsLoading] = useState(false);
-  const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -92,7 +134,9 @@ export default function Stage5() {
     (!!d.itemCode && String(record?.data?.itemCode || "").trim().toLowerCase() === d.itemCode.trim().toLowerCase()) ||
     String(record?.data?.itemName || "").trim().toLowerCase() === d.itemName.trim().toLowerCase();
   const otpSelectedFor = (recordId: string) =>
-    Object.entries(otpPick).filter(([k]) => k.startsWith(`${recordId}|`)).reduce((sum, [, q]) => sum + (Number(q) || 0), 0);
+    Object.entries(otpPick)
+      .filter(([k]) => k.startsWith(`${recordId}|`))
+      .reduce((sum, [, q]) => sum + (Number(q) || 0), 0);
 
   // Shared fields for bulk PO
   const [commonPONumber, setCommonPONumber] = useState("");
@@ -102,7 +146,6 @@ export default function Stage5() {
   const [commonPkgAmount, setCommonPkgAmount] = useState("");
   const [commonPkgGST, setCommonPkgGST] = useState("");
 
-  // Derived: total packaging (base + gst)
   const getPkgTotals = (pkgAmount: string, pkgGST: string, count: number) => {
     const base = parseFloat(pkgAmount) || 0;
     let gstRate = 0;
@@ -117,83 +160,87 @@ export default function Stage5() {
   };
 
   const [searchTerm, setSearchTerm] = useState("");
+  const debouncedSearch = useDebounce(searchTerm, 400);
   const [indentFilter, setIndentFilter] = useState<"no_filter" | "increasing" | "decreasing">("no_filter");
   const warehouseOptions = useWarehouseOptions();
   const [locationFilter, setLocationFilter] = useState("All");
+  const [filterDialogOpen, setFilterDialogOpen] = useState(false);
+  const activeFilterCount = (indentFilter !== "no_filter" ? 1 : 0) + (locationFilter !== "All" ? 1 : 0);
 
-  const fetchData = async () => {
+  const pendingColumnPanel = useColumnVisibility("pfms_po_entry_cols_pending", PENDING_COLUMNS);
+  const historyColumnPanel = useColumnVisibility("pfms_po_entry_cols_history", HISTORY_COLUMNS);
+  const columnPanel = activeTab === "pending" ? pendingColumnPanel : historyColumnPanel;
+  const visiblePendingColumnsList = useMemo(
+    () => PENDING_COLUMNS.filter((c) => pendingColumnPanel.visible[c.key] !== false),
+    [pendingColumnPanel.visible]
+  );
+  const visibleHistoryColumnsList = useMemo(
+    () => HISTORY_COLUMNS.filter((c) => historyColumnPanel.visible[c.key] !== false),
+    [historyColumnPanel.visible]
+  );
+
+  useEffect(() => {
+    setPendingPage(1);
+    setHistoryPage(1);
+  }, [debouncedSearch, locationFilter, indentFilter]);
+
+  useEffect(() => {
+    const page = activeTab === "pending" ? pendingPage : historyPage;
+    const pageSize = activeTab === "pending" ? pendingPageSize : historyPageSize;
+    const controller = new AbortController();
     setIsLoading(true);
-    try {
-      const params = new URLSearchParams({ view: "pending", _t: String(Date.now()) });
-      if (role) params.set("role", role);
-      if (recordsAccess) params.set("records", recordsAccess);
 
-      const res = await fetch(`/api/po-entry?${params.toString()}`);
-      const json = await res.json();
-      if (json.success) {
-        setPendingRaw(json.pending || []);
+    const qs = new URLSearchParams({
+      tab: activeTab,
+      page: String(page),
+      pageSize: String(pageSize),
+      sort: indentFilter === "decreasing" ? "desc" : "asc",
+      location: locationFilter,
+    });
+    if (debouncedSearch) qs.set("search", debouncedSearch);
+    if (role) qs.set("role", role);
+    if (recordsAccess) qs.set("records", recordsAccess);
+
+    fetch(`/api/po-entry?${qs.toString()}`, { signal: controller.signal })
+      .then((res) => res.json())
+      .then((json) => {
+        if (!json.success) {
+          toast.error(json.error || "Failed to load PO entries");
+          return;
+        }
+        if (activeTab === "pending") setPendingRows(json.data || []);
+        else setHistoryRows(json.data || []);
+        setPendingCount(json.pendingCount || 0);
         setHistoryCount(json.historyCount || 0);
-      }
-    } catch (e) {
-      console.error("Fetch error Stage 5:", e);
-    }
-    setIsLoading(false);
-  };
-
-  useEffect(() => {
-    fetchData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const historyLoadedRef = React.useRef(false);
-  const hasHistoryFilter = !!searchTerm;
-  const historyLimit = hasHistoryFilter ? HISTORY_FILTERED_LIMIT : HISTORY_DEFAULT_LIMIT;
-
-  const fetchHistory = React.useCallback(async () => {
-    setIsHistoryLoading(true);
-    try {
-      const params = new URLSearchParams({
-        view: "history",
-        page: String(historyPage),
-        sort: indentFilter === "decreasing" ? "desc" : "asc",
+      })
+      .catch((e) => {
+        if (e.name !== "AbortError") {
+          console.error("Fetch error Stage 5:", e);
+          toast.error("Failed to load PO entries");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsLoading(false);
       });
-      if (searchTerm) params.set("search", searchTerm);
-      if (locationFilter !== "All") params.set("location", locationFilter);
-      if (role) params.set("role", role);
-      if (recordsAccess) params.set("records", recordsAccess);
 
-      const res = await fetch(`/api/po-entry?${params.toString()}`);
-      const json = await res.json();
-      if (json.success) {
-        setHistoryRecords(json.history || []);
-        setHistoryTotalCount(json.totalCount || 0);
-        setPoTotalMap(new Map(Object.entries(json.poTotals || {})));
-      } else {
-        toast.error(json.error || "Failed to load history");
-      }
-    } catch (e) {
-      console.error("History fetch error:", e);
-      toast.error("Failed to load history");
-    }
-    setIsHistoryLoading(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyPage, searchTerm, indentFilter, locationFilter, role, recordsAccess]);
+    return () => controller.abort();
+  }, [
+    activeTab,
+    pendingPage,
+    historyPage,
+    pendingPageSize,
+    historyPageSize,
+    debouncedSearch,
+    locationFilter,
+    indentFilter,
+    role,
+    recordsAccess,
+    refreshNonce,
+  ]);
 
-  useEffect(() => {
-    if (activeTab !== "history") return;
-    const debounceMs = historyLoadedRef.current ? 350 : 0;
-    const timer = setTimeout(() => {
-      historyLoadedRef.current = true;
-      fetchHistory();
-    }, debounceMs);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, historyPage, searchTerm, indentFilter, locationFilter]);
-
-  useEffect(() => {
-    setHistoryPage(0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchTerm, indentFilter, locationFilter]);
+  const refreshData = useCallback(() => {
+    setRefreshNonce((n) => n + 1);
+  }, []);
 
   // ---- Admin: edit every indent under a completed record's PO Number ----
   const handleOpenEditHistory = async (record: any) => {
@@ -234,8 +281,6 @@ export default function Stage5() {
     );
   };
 
-  // Live preview only — mirrors the server's own formula in editHistoryGroup so what the
-  // admin sees before saving matches what actually gets written.
   const previewTotalWithTax = (basicValue: string, gst: string) => {
     const basic = parseFloat(basicValue) || 0;
     const gstRate = (parseFloat(String(gst || "").replace("%", "")) || 0) / 100;
@@ -277,7 +322,7 @@ export default function Stage5() {
 
       toast.success(`PO ${editGroupPoNumber} updated (${editGroupItems.length} item${editGroupItems.length === 1 ? "" : "s"})`);
       setOpenEditModal(false);
-      await fetchHistory();
+      refreshData();
     } catch (err: any) {
       toast.error(err.message || "Failed to save changes");
     } finally {
@@ -285,67 +330,41 @@ export default function Stage5() {
     }
   };
 
-  // Pending is a small, always-fully-loaded dataset (server already applies
-  // purchaser-visibility), so search/sort filtering here stays client-side — only
-  // History needs server-side filtering/sorting + pagination.
-  const pending = useMemo(() => {
-    const records = pendingRaw
-      .filter((r) => locationFilter === "All" || r.data.warehouseLocation === locationFilter)
-      .filter((r) => {
-        const searchLower = searchTerm.toLowerCase();
-        const selectedId = String(r.data.selectedVendor || "1");
-        const idx = parseInt(selectedId.toLowerCase().replace("vendor", "").trim(), 10) || 1;
-        const vName = r.data[`vendor${idx}Name`] || "";
+  const getVendorData = (record: any) => {
+    const selName = String(record.data.selectedVendor || "").trim().toLowerCase();
+    let idx = 1;
+    if (String(record.data.vendor2Name || "").trim().toLowerCase() === selName) idx = 2;
+    else if (String(record.data.vendor3Name || "").trim().toLowerCase() === selName) idx = 3;
 
-        return (
-          r.data.indentNumber?.toLowerCase().includes(searchLower) ||
-          r.data.itemName?.toLowerCase().includes(searchLower) ||
-          vName.toLowerCase().includes(searchLower) ||
-          String(r.data.poNumber || "").toLowerCase().includes(searchLower)
-        );
-      });
+    return {
+      name: record.data[`vendor${idx}Name`] || "-",
+      rate: record.data[`vendor${idx}Rate`],
+      terms: record.data[`vendor${idx}Terms`],
+      delivery: record.data[`vendor${idx}DeliveryDate`],
+      warrantyType: record.data[`vendor${idx}WarrantyType`],
+      attachment: record.data[`vendor${idx}Attachment`],
+      approvedBy: record.data.approvedBy || "Auto-Approved",
+    };
+  };
 
-    return sortByIndentNumber(records, indentFilter === "decreasing" ? "desc" : "asc");
-  }, [pendingRaw, searchTerm, indentFilter, locationFilter]);
-
-  // historyRecords/poTotalMap are already filtered/searched/sorted/paginated
-  // server-side (see fetchHistory above) — used as-is, no client-side re-filtering.
-  const completed = historyRecords;
-
-  const baseColumns = [
-    { key: "indentNumber", label: "Indent-No", icon: null },
-    { key: "planned4", label: "Planned", icon: null },
-    { key: "actual4", label: "Actual", icon: null },
-    { key: "itemName", label: "Item", icon: null },
-    { key: "quantity", label: "Qty", icon: null },
-  ];
-
-  const [selectedColumns, setSelectedColumns] = useState<string[]>(
-    baseColumns.map((c) => c.key)
-  );
-
-  const paymentTermsList = [
-    { value: "15", label: "15 days" },
-    { value: "30", label: "30 days" },
-    { value: "60", label: "60 days" },
-    { value: "90", label: "90 days" },
-    { value: "advance", label: "Advance" },
-    { value: "PI", label: "PI (Proforma Invoice)" },
-  ];
+  const getSelectedRecord = (id: string) =>
+    selectedRecordsMap.get(id) || pendingRows.find((r) => r.id === id);
 
   const handleOpenBulkForm = () => {
     if (selectedRecordIds.length === 0) return;
 
     const initialData: Record<string, any> = {};
+    const recs: any[] = [];
     selectedRecordIds.forEach((id) => {
-      const record = pending.find((r) => r.id === id);
+      const record = getSelectedRecord(id);
+      if (record) recs.push(record);
       const vendorData = record ? getVendorData(record) : { rate: 0 };
       const rate = parseFloat(vendorData.rate) || 0;
       const quantity = parseFloat(record?.data?.quantity) || 0;
       const basicValue = (rate * quantity).toFixed(2);
 
       initialData[id] = {
-        basicValue: basicValue,
+        basicValue,
         totalWithTax: basicValue,
         hsn: "",
         gst: "",
@@ -358,9 +377,8 @@ export default function Stage5() {
     setCommonPkgGST("");
     setOpen(true);
 
-    // Load the OTP orders waiting for these items; an order whose own PFMS indent is this
+    // Load OTP orders waiting for these items; an order whose own PFMS indent is this
     // PO line comes pre-ticked with its full pending qty.
-    const recs = selectedRecordIds.map((id) => pending.find((r) => r.id === id)).filter(Boolean) as any[];
     setOtpPick({});
     setOtpDemand(null);
     setOtpDemandError(null);
@@ -432,20 +450,22 @@ export default function Stage5() {
       toast.error(`OTP order qty for ${badQty.itemName} must be between 1 and ${badQty.pending}.`);
       return;
     }
-    const overLine = selectedRecordIds.find((id) => otpSelectedFor(id) > (parseFloat(pending.find((r) => r.id === id)?.data?.quantity) || 0));
+    const overLine = selectedRecordIds.find((id) => otpSelectedFor(id) > (parseFloat(getSelectedRecord(id)?.data?.quantity) || 0));
     if (overLine) {
-      toast.error(`OTP orders ticked for ${pending.find((r) => r.id === overLine)?.data?.itemName} exceed this PO line's qty.`);
+      toast.error(`OTP orders ticked for ${getSelectedRecord(overLine)?.data?.itemName} exceed this PO line's qty.`);
       return;
     }
 
     setIsSubmitting(true);
     setSubmitError(null);
 
-    const recordsToProcess = selectedRecordIds.map((id) => {
-      const record = pending.find((r) => r.id === id);
-      const data = bulkFormData[id];
-      return { record, data };
-    }).filter((item) => item.record);
+    const recordsToProcess = selectedRecordIds
+      .map((id) => {
+        const record = getSelectedRecord(id);
+        const data = bulkFormData[id];
+        return { record, data };
+      })
+      .filter((item) => item.record);
 
     const processPromise = (async () => {
       try {
@@ -459,7 +479,7 @@ export default function Stage5() {
 
             const uploadRes = await fetch("/api/upload-supabase", {
               method: "POST",
-              body: fileData
+              body: fileData,
             });
 
             if (!uploadRes.ok) throw new Error(`Upload failed with status ${uploadRes.status}`);
@@ -477,12 +497,7 @@ export default function Stage5() {
         }
 
         const recordsPayload = recordsToProcess.map(({ record, data }) => {
-          const { perItemPkgTotal } = getPkgTotals(
-            commonPkgAmount,
-            commonPkgGST,
-            recordsToProcess.length
-          );
-
+          const { perItemPkgTotal } = getPkgTotals(commonPkgAmount, commonPkgGST, recordsToProcess.length);
           const basicVal = parseFloat(data.basicValue) || 0;
           const existingTax = parseFloat(data.totalWithTax) - basicVal;
           const finalTotalWithTax = (basicVal + existingTax + perItemPkgTotal).toFixed(2);
@@ -492,15 +507,13 @@ export default function Stage5() {
             basicValue: data.basicValue,
             totalWithTax: finalTotalWithTax,
             hsn: data.hsn,
-            gst: data.gst
+            gst: data.gst,
           };
         });
 
         const res = await fetch("/api/po-entry", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "insertPOEntry",
             poNumber: commonPONumber,
@@ -509,8 +522,8 @@ export default function Stage5() {
             pkgGST: commonPkgGST || null,
             records: recordsPayload,
             otpAllocations: otpAllocations.map(({ pending: _p, ...a }) => a),
-            by: user
-          })
+            by: user,
+          }),
         });
 
         const result = await res.json();
@@ -522,11 +535,15 @@ export default function Stage5() {
         }
 
         invalidateSidebarCounts();
-        await fetchData();
+        refreshData();
         setOpen(false);
         setSelectedRecordIds([]);
+        setSelectedRecordsMap(new Map());
         setBulkFormData({});
         return { successCount: recordsToProcess.length, total: recordsToProcess.length };
+      } catch (err: any) {
+        setSubmitError(err.message || "Error during bulk processing");
+        throw err;
       } finally {
         setIsSubmitting(false);
       }
@@ -539,333 +556,296 @@ export default function Stage5() {
     });
   };
 
-  const handleCommonFileChange = (file: File | null) => {
-    setCommonPOCopy(file);
-  };
-
-  const handleCommonFileRemove = () => {
-    setCommonPOCopy(null);
-  };
-
-  const getVendorData = (record: any) => {
-    const selName = String(record.data.selectedVendor || "").trim().toLowerCase();
-    let idx = 1;
-    if (String(record.data.vendor2Name || "").trim().toLowerCase() === selName) idx = 2;
-    else if (String(record.data.vendor3Name || "").trim().toLowerCase() === selName) idx = 3;
-
-    return {
-      name: record.data[`vendor${idx}Name`] || "-",
-      rate: record.data[`vendor${idx}Rate`],
-      terms: record.data[`vendor${idx}Terms`],
-      delivery: record.data[`vendor${idx}DeliveryDate`],
-      warrantyType: record.data[`vendor${idx}WarrantyType`],
-      attachment: record.data[`vendor${idx}Attachment`],
-      approvedBy: record.data.approvedBy || "Auto-Approved",
-    };
-  };
-
   const toggleSelectAll = () => {
-    if (selectedRecordIds.length === pending.length) {
-      setSelectedRecordIds([]);
+    const allSelected = pendingRows.length > 0 && pendingRows.every((r) => selectedRecordIds.includes(r.id));
+    if (allSelected) {
+      const drop = new Set(pendingRows.map((r) => r.id));
+      setSelectedRecordIds((prev) => prev.filter((id) => !drop.has(id)));
+      setSelectedRecordsMap((prev) => {
+        const next = new Map(prev);
+        drop.forEach((id) => next.delete(id));
+        return next;
+      });
     } else {
-      setSelectedRecordIds(pending.map((r) => r.id));
+      const addIds = pendingRows.map((r) => r.id);
+      setSelectedRecordIds((prev) => Array.from(new Set([...prev, ...addIds])));
+      setSelectedRecordsMap((prev) => {
+        const next = new Map(prev);
+        pendingRows.forEach((r) => next.set(r.id, r));
+        return next;
+      });
     }
   };
 
-  const toggleSelectOne = (id: string) => {
+  const toggleSelectOne = (record: any) => {
     setSelectedRecordIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+      prev.includes(record.id) ? prev.filter((x) => x !== record.id) : [...prev, record.id]
     );
+    setSelectedRecordsMap((prev) => {
+      const next = new Map(prev);
+      if (next.has(record.id)) next.delete(record.id);
+      else next.set(record.id, record);
+      return next;
+    });
   };
 
-  const ColumnSelector = () => (
-    <Popover>
-      <PopoverTrigger asChild>
-        <Button variant="outline" className="w-40 justify-start border-indigo-150 text-indigo-700 bg-white hover:bg-indigo-50/50 hover:text-indigo-800 shadow-xs">
-          {selectedColumns.length === baseColumns.length
-            ? "All columns"
-            : `${selectedColumns.length} column${selectedColumns.length > 1 ? "s" : ""} selected`}
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent className="w-40 p-2">
-        <div className="space-y-2">
-          <div className="flex items-center space-x-2 pb-2 border-b border-indigo-100">
-            <Checkbox
-              checked={selectedColumns.length === baseColumns.length}
-              onCheckedChange={(c) => {
-                if (c) setSelectedColumns(baseColumns.map((col) => col.key));
-                else setSelectedColumns([]);
-              }}
-            />
-            <Label className="text-sm font-medium">All Columns</Label>
-          </div>
-          {baseColumns.map((col) => (
-            <div key={col.key} className="flex items-center space-x-2 py-1">
-              <Checkbox
-                checked={selectedColumns.includes(col.key)}
-                onCheckedChange={(checked) => {
-                  if (checked) {
-                    setSelectedColumns((prev) => [...prev, col.key]);
-                  } else {
-                    setSelectedColumns((prev) => prev.filter((c) => c !== col.key));
-                  }
-                }}
-              />
-              <Label className="text-sm">{col.label}</Label>
-            </div>
-          ))}
-        </div>
-      </PopoverContent>
-    </Popover>
-  );
-
   return (
-    <div className="p-6 h-[calc(100vh-2rem)] flex flex-col overflow-hidden">
-      {/* Header */}
-      <div className="mb-6 p-6 bg-gradient-to-r from-indigo-50/50 via-blue-50/20 to-white border border-indigo-100/60 rounded-xl shadow-xs shrink-0">
-        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-          <div className="flex items-center gap-4">
-            <div className="p-3 bg-gradient-to-br from-indigo-500 to-indigo-700 rounded-lg shadow-indigo-100 shadow-xl text-white">
-              <FileText className="w-6 h-6" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-2xl font-extrabold text-indigo-950 tracking-tight">Stage 5: PO Creation</h2>
-              </div>
-              {submitError && (
-                <p className="text-red-650 text-sm mt-2 font-semibold bg-red-50 p-2 rounded border border-red-100 flex items-center gap-2">
-                  <span className="w-2 h-2 bg-red-600 rounded-full animate-pulse" />
-                  {submitError}
-                </p>
-              )}
-            </div>
-          </div>
-          <div className="flex items-center gap-4">
-            <div className="relative w-full max-w-sm">
-              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-indigo-500" />
-              <Input
-                placeholder="Search by Indent, Item, Vendor..."
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                className="pl-9 bg-white border-indigo-100 focus-visible:ring-indigo-500"
-              />
-            </div>
-            <div className="h-8 w-px bg-indigo-100/60 mx-2" />
-            <div className="flex items-center gap-4">
-              <Label className="text-sm font-semibold text-indigo-900 hidden md:inline-block">Show Columns:</Label>
-              <ColumnSelector />
-            </div>
-          </div>
+    <div className="h-full flex flex-col p-2 sm:p-4 gap-2 bg-background overflow-hidden">
+      {submitError && (
+        <div className="shrink-0 p-3 bg-red-50 border border-red-200 text-red-600 rounded-lg text-sm flex items-center justify-between gap-2">
+          <span><span className="font-medium">Error:</span> {submitError}</span>
+          <button type="button" onClick={() => setSubmitError(null)} className="text-red-500 hover:text-red-700" aria-label="Dismiss">
+            <X className="w-4 h-4" />
+          </button>
         </div>
-      </div>
+      )}
 
-      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as any)} className="flex-1 flex flex-col overflow-hidden">
-        <div className="shrink-0 mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-            <TabsList className="bg-indigo-50/50 p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-indigo-100/50 w-[420px] shadow-2xs">
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => setActiveTab(v as "pending" | "history")}
+        className="w-full flex-1 flex flex-col min-h-0 gap-2"
+      >
+        <div className="shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <TabsList className="bg-muted p-1 rounded-xl h-auto grid grid-cols-2 gap-1.5 border border-border w-full sm:w-auto shadow-2xs">
               <TabsTrigger
                 value="pending"
-                className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
+                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-foreground"
               >
-                <ClipboardList className="w-5 h-5 opacity-80" />
-                <div className="flex flex-col items-start leading-none gap-1 text-left">
-                  <span className="font-bold">Pending</span>
-                  <span className="text-[10px] opacity-70">Awaiting processing</span>
-                </div>
-                <Badge variant="secondary" className={cn(
-                  "px-2.5 py-0.5 font-extrabold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                  activeTab === "pending"
-                    ? "bg-white text-red-600 shadow-xs"
-                    : "bg-red-100 text-red-700"
-                )}>
-                  {pending.length}
+                <ClipboardList className="w-5 h-5 opacity-80 shrink-0" />
+                <span className="font-bold">Pending</span>
+                <Badge
+                  variant="secondary"
+                  className={cn(
+                    "px-2.5 py-0.5 font-extrabold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
+                    activeTab === "pending" ? "bg-white text-red-600 shadow-xs" : "bg-red-100 text-red-700"
+                  )}
+                >
+                  {pendingCount}
                 </Badge>
               </TabsTrigger>
               <TabsTrigger
                 value="history"
-                className="text-base py-3 px-6 rounded-lg data-[state=active]:bg-gradient-to-r data-[state=active]:from-indigo-600 data-[state=active]:to-blue-600 data-[state=active]:text-white data-[state=active]:shadow-md flex items-center gap-3 transition-all cursor-pointer text-slate-700"
+                className="text-sm sm:text-base py-1.5 px-2.5 sm:py-2 sm:px-4 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-md flex items-center gap-2 sm:gap-3 transition-all cursor-pointer text-foreground"
               >
-                <History className="w-5 h-5 opacity-80" />
-                <div className="flex flex-col items-start leading-none gap-1 text-left">
-                  <span className="font-bold">History</span>
-                  <span className="text-[10px] opacity-70 font-medium">Completed records</span>
-                </div>
-                <Badge variant="secondary" className={cn(
-                  "px-2.5 py-0.5 font-bold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
-                  activeTab === "history"
-                    ? "bg-white text-emerald-600 shadow-xs"
-                    : "bg-green-100 text-green-800"
-                )}>
-                  {historyLoadedRef.current ? historyTotalCount : historyCount}
+                <History className="w-5 h-5 opacity-80 shrink-0" />
+                <span className="font-bold">History</span>
+                <Badge
+                  variant="secondary"
+                  className={cn(
+                    "px-2.5 py-0.5 font-bold rounded-full text-xs min-w-[24px] text-center border-none transition-all",
+                    activeTab === "history" ? "bg-white text-emerald-600 shadow-xs" : "bg-green-100 text-green-800"
+                  )}
+                >
+                  {historyCount}
                 </Badge>
               </TabsTrigger>
             </TabsList>
 
-            <div className="flex items-center gap-3 shrink-0">
-              <span className="text-sm font-semibold text-slate-700">Indent Wise Filter:</span>
-              <Select value={indentFilter} onValueChange={(val) => setIndentFilter(val as any)}>
-                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
-                  <SelectValue placeholder="No Filter" />
-                </SelectTrigger>
-                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
-                  <SelectItem value="no_filter" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">No Filter</SelectItem>
-                  <SelectItem value="increasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Increasing</SelectItem>
-                  <SelectItem value="decreasing" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">Decreasing</SelectItem>
-                </SelectContent>
-              </Select>
+            <div className="relative w-full sm:flex-1 sm:min-w-[200px] sm:max-w-sm">
+              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+              <Input
+                placeholder="Search Indent, Item, Vendor, PO..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                className="h-9 pl-9 bg-card border-input focus:ring-ring focus:border-ring"
+              />
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
-              <span className="text-sm font-semibold text-slate-700">Location:</span>
-              <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
-                <SelectTrigger className="w-[180px] bg-white border border-indigo-100 hover:border-indigo-200 focus:ring-2 focus:ring-indigo-500 rounded-lg text-slate-700 font-semibold shadow-xs">
-                  <SelectValue placeholder="All Locations" />
-                </SelectTrigger>
-                <SelectContent className="bg-white border border-indigo-100 rounded-lg shadow-md">
-                  <SelectItem value="All" className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">All Locations</SelectItem>
-                  {warehouseOptions.map((loc) => (
-                    <SelectItem key={loc} value={loc} className="text-slate-700 hover:bg-indigo-50 focus:bg-indigo-50 font-medium">{loc}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-
-          {selectedRecordIds.length > 0 && activeTab === "pending" && (
-            <Button
-              onClick={handleOpenBulkForm}
-              className="animate-in fade-in zoom-in duration-200 shadow-md shadow-green-100 bg-gradient-to-r from-emerald-600 to-green-600 hover:from-emerald-700 hover:to-green-700 text-white px-6 py-3 h-auto text-sm font-bold rounded-lg"
+            <button
+              type="button"
+              onClick={() => setFilterDialogOpen(true)}
+              className="inline-flex h-9 shrink-0 items-center gap-2 rounded-md border border-input bg-card px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
             >
-              Create PO ({selectedRecordIds.length})
-            </Button>
-          )}
+              <SlidersHorizontal className="h-4 w-4" />
+              Filters
+              {activeFilterCount > 0 && (
+                <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">{activeFilterCount}</span>
+              )}
+            </button>
+
+            <ColumnSelector
+              options={activeTab === "pending" ? PENDING_COLUMNS : HISTORY_COLUMNS}
+              visible={columnPanel.visible}
+              onToggle={columnPanel.toggle}
+              onSelectAll={columnPanel.showAll}
+              onHideAll={() => columnPanel.hideAll()}
+            />
+
+            {selectedRecordIds.length > 0 && activeTab === "pending" && (
+              <div className="flex items-center gap-2 w-full sm:w-auto sm:ml-auto">
+                <Button
+                  onClick={handleOpenBulkForm}
+                  className="h-9 px-3 bg-sidebar-primary hover:bg-sidebar-primary/90 text-sidebar-primary-foreground font-medium"
+                >
+                  Create PO ({selectedRecordIds.length})
+                </Button>
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* PENDING */}
-        <TabsContent value="pending" className="mt-0 flex-1 flex flex-col overflow-hidden">
-          {isLoading ? (
-            <div className="flex flex-col items-center justify-center py-24 bg-white border rounded-lg shadow-sm">
-              <Loader2 className="w-12 h-12 animate-spin text-black mb-4" />
-              <p className="text-lg font-medium text-gray-900">Loading...</p>
+        {filterDialogOpen && (
+          <div
+            className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40 p-4"
+            onClick={() => setFilterDialogOpen(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Filters"
+              className="flex max-h-[90vh] w-full max-w-md flex-col rounded-xl bg-card border border-border shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+                <h2 className="text-lg font-semibold text-foreground">Filters</h2>
+                <button
+                  type="button"
+                  onClick={() => setFilterDialogOpen(false)}
+                  className="rounded-md p-1 text-muted-foreground hover:bg-accent"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+                <div className="space-y-1.5">
+                  <label className="text-sm font-semibold text-foreground">Indent Wise Filter</label>
+                  <Select value={indentFilter} onValueChange={(val) => setIndentFilter(val as any)}>
+                    <SelectTrigger className="w-full border-input bg-card">
+                      <SelectValue placeholder="No Filter" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="no_filter">No Filter</SelectItem>
+                      <SelectItem value="increasing">Increasing</SelectItem>
+                      <SelectItem value="decreasing">Decreasing</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-sm font-semibold text-foreground">Location</label>
+                  <Select value={locationFilter} onValueChange={(val) => setLocationFilter(val)}>
+                    <SelectTrigger className="w-full border-input bg-card">
+                      <SelectValue placeholder="All Locations" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="All">All Locations</SelectItem>
+                      {warehouseOptions.map((loc) => (
+                        <SelectItem key={loc} value={loc}>{loc}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between border-t border-border px-5 py-3">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setIndentFilter("no_filter");
+                    setLocationFilter("All");
+                  }}
+                >
+                  Reset
+                </Button>
+                <Button type="button" size="sm" onClick={() => setFilterDialogOpen(false)}>
+                  Done
+                </Button>
+              </div>
             </div>
-          ) : pending.length === 0 ? (
-            <div className="text-center py-12 text-gray-500 border rounded-lg bg-gray-50">
-              <p className="text-lg">No pending PO entries</p>
-              <p className="text-sm mt-1">All purchase orders are created!</p>
-            </div>
-          ) : (
+          </div>
+        )}
+
+        <div className="flex-1 min-h-0">
+          <TabsContent value="pending" className="mt-0 outline-none h-full">
             <PoEntryPending
-              pending={pending}
+              pending={pendingRows}
               selectedRecordIds={selectedRecordIds}
               toggleSelectAll={toggleSelectAll}
               toggleSelectOne={toggleSelectOne}
-              selectedColumns={selectedColumns}
-              baseColumns={baseColumns}
+              visibleColumns={visiblePendingColumnsList}
               getVendorData={getVendorData}
-              paymentTermsList={paymentTermsList}
+              paymentTermsList={PAYMENT_TERMS_LIST}
+              fillHeight
+              page={pendingPage}
+              pageSize={pendingPageSize}
+              totalCount={pendingCount}
+              onPageChange={setPendingPage}
+              onPageSizeChange={(s) => {
+                setPendingPageSize(s);
+                setPendingPage(1);
+              }}
+              loading={isLoading && activeTab === "pending"}
             />
-          )}
-        </TabsContent>
+          </TabsContent>
 
-        {/* HISTORY */}
-        <TabsContent value="history" className="mt-0 flex-1 flex flex-col overflow-hidden">
-          {isHistoryLoading ? (
-            <div className="flex flex-col items-center justify-center py-24 bg-white border rounded-lg shadow-sm">
-              <Loader2 className="w-12 h-12 animate-spin text-black mb-4" />
-              <p className="text-lg font-medium text-gray-900">Loading History...</p>
-              <p className="text-sm text-gray-500 mt-1">Fetching completed orders</p>
-            </div>
-          ) : completed.length === 0 ? (
-            <div className="text-center py-12 text-gray-500 border rounded-lg bg-gray-50">
-              <p className="text-lg">No completed POs</p>
-            </div>
-          ) : (
-            <>
-              <PoEntryHistory
-                completed={completed}
-                getVendorData={getVendorData}
-                paymentTermsList={paymentTermsList}
-                poTotalMap={poTotalMap}
-                isAdmin={isAdmin}
-                onEdit={handleOpenEditHistory}
-              />
-              {historyTotalCount > historyLimit && (
-                <div className="flex items-center justify-between mt-3 text-sm text-slate-600 shrink-0">
-                  {hasHistoryFilter ? (
-                    <>
-                      <span>
-                        Showing {historyPage * historyLimit + 1}-
-                        {Math.min((historyPage + 1) * historyLimit, historyTotalCount)} of {historyTotalCount}
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={historyPage === 0 || isHistoryLoading}
-                          onClick={() => setHistoryPage((p) => Math.max(0, p - 1))}
-                        >
-                          Previous
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={(historyPage + 1) * historyLimit >= historyTotalCount || isHistoryLoading}
-                          onClick={() => setHistoryPage((p) => p + 1)}
-                        >
-                          Next
-                        </Button>
-                      </div>
-                    </>
-                  ) : (
-                    <span>
-                      Showing first {historyLimit} of {historyTotalCount} — search to see more
-                    </span>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-        </TabsContent>
+          <TabsContent value="history" className="mt-0 outline-none h-full">
+            <PoEntryHistory
+              completed={historyRows}
+              visibleColumns={visibleHistoryColumnsList}
+              getVendorData={getVendorData}
+              paymentTermsList={PAYMENT_TERMS_LIST}
+              isAdmin={isAdmin}
+              onEdit={handleOpenEditHistory}
+              fillHeight
+              page={historyPage}
+              pageSize={historyPageSize}
+              totalCount={historyCount}
+              onPageChange={setHistoryPage}
+              onPageSizeChange={(s) => {
+                setHistoryPageSize(s);
+                setHistoryPage(1);
+              }}
+              loading={isLoading && activeTab === "history"}
+            />
+          </TabsContent>
+        </div>
       </Tabs>
 
       {/* BULK PO MODAL */}
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-5xl max-h-[90vh] flex flex-col p-0 overflow-hidden border-none shadow-2xl rounded-xl border border-indigo-150">
-          <div className="bg-gradient-to-r from-slate-900 to-indigo-950 px-6 py-4 flex flex-col gap-1 flex-shrink-0">
-            <DialogTitle className="text-white text-lg font-bold">Bulk PO Creation ({selectedRecordIds.length} items)</DialogTitle>
-            <p className="text-slate-400 text-xs">Fill PO details for all selected items</p>
+        <DialogContent className="w-[95vw] sm:max-w-5xl max-h-[92vh] flex flex-col p-0 overflow-hidden border border-border shadow-2xl rounded-xl bg-card">
+          <div className="bg-slate-900 px-4 sm:px-6 py-4 flex flex-col gap-1 shrink-0">
+            <DialogTitle className="text-white text-base sm:text-lg font-bold">
+              Bulk PO Creation ({selectedRecordIds.length} item{selectedRecordIds.length > 1 ? "s" : ""})
+            </DialogTitle>
+            <p className="text-slate-300 text-xs">Fill PO details for all selected items</p>
           </div>
 
-          <form onSubmit={handleBulkSubmit} className="flex-1 overflow-y-auto space-y-6 p-6">
+          <form onSubmit={handleBulkSubmit} className="flex-1 overflow-y-auto space-y-5 p-4 sm:p-6">
             {selectedRecordIds.length > 1 && (
-              <div className="flex items-center gap-2 max-w-sm bg-indigo-50/40 p-3 rounded-xl border border-indigo-100 shadow-2xs">
-                <Label htmlFor="grand-total-display" className="text-xs font-bold uppercase tracking-wider text-indigo-950 whitespace-nowrap">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 max-w-sm bg-muted/50 p-3 rounded-xl border border-border">
+                <Label htmlFor="grand-total-display" className="text-xs font-bold uppercase tracking-wider text-foreground whitespace-nowrap">
                   Grand Total (w/ Tax):
                 </Label>
                 <div className="relative flex-1">
-                  <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-sm text-indigo-950 font-bold">₹</span>
+                  <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-sm text-foreground font-bold">₹</span>
                   <Input
                     id="grand-total-display"
                     type="text"
                     readOnly
-                    value={(selectedRecordIds.reduce((sum, recordId) => {
-                      const data = bulkFormData[recordId] || {};
-                      return sum + (parseFloat(data.totalWithTax) || 0);
-                    }, 0) + getPkgTotals(commonPkgAmount, commonPkgGST, selectedRecordIds.length).totalPkg).toLocaleString('en-IN', {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2
-                    })}
-                    className="pl-7 bg-white border-indigo-150 cursor-not-allowed font-extrabold text-emerald-700 h-9 focus:ring-indigo-500"
+                    value={(
+                      selectedRecordIds.reduce((sum, recordId) => {
+                        const data = bulkFormData[recordId] || {};
+                        return sum + (parseFloat(data.totalWithTax) || 0);
+                      }, 0) + getPkgTotals(commonPkgAmount, commonPkgGST, selectedRecordIds.length).totalPkg
+                    ).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    className="pl-7 bg-card border-input cursor-not-allowed font-extrabold text-emerald-700 h-9"
                   />
                 </div>
               </div>
             )}
-            {/* SHARED PO NUMBER - AT TOP */}
-            <div className="border border-indigo-100 rounded-xl p-4 bg-indigo-50/15 shadow-2xs">
+
+            {/* SHARED PO NUMBER */}
+            <div className="border border-border rounded-xl p-4 bg-muted/20">
               <div className="space-y-2">
-                <Label htmlFor="common-poNumber" className="text-sm font-bold text-indigo-950 uppercase tracking-wider">
+                <Label htmlFor="common-poNumber" className="text-sm font-bold text-foreground uppercase tracking-wider">
                   PO Number <span className="text-red-500">*</span>
-                  <span className="text-xs font-normal text-slate-500 ml-2">(applies to all items)</span>
+                  <span className="text-xs font-normal text-muted-foreground ml-2">(applies to all items)</span>
                 </Label>
                 <Input
                   id="common-poNumber"
@@ -873,21 +853,21 @@ export default function Stage5() {
                   onChange={(e) => setCommonPONumber(e.target.value)}
                   required
                   placeholder="PO-2025-001"
-                  className="bg-white border-indigo-150 focus-visible:ring-indigo-500"
+                  className="bg-card border-input"
                 />
               </div>
             </div>
 
-            {/* SHARED PACKAGING/FORWARDING SECTION */}
-            <div className="border border-indigo-100 rounded-xl p-4 bg-amber-50/15 shadow-2xs">
+            {/* SHARED PACKAGING/FORWARDING */}
+            <div className="border border-border rounded-xl p-4 bg-amber-50/30">
               <div className="space-y-3">
-                <Label className="text-sm font-bold text-indigo-950 uppercase tracking-wider">
+                <Label className="text-sm font-bold text-foreground uppercase tracking-wider">
                   Packaging / Forwarding
-                  <span className="text-xs font-normal text-slate-500 ml-2">(applies to all items, divided equally)</span>
+                  <span className="text-xs font-normal text-muted-foreground ml-2">(applies to all items, divided equally)</span>
                 </Label>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="space-y-2">
-                    <Label htmlFor="common-pkgAmount" className="text-xs font-semibold text-slate-700">Amount</Label>
+                    <Label htmlFor="common-pkgAmount" className="text-xs font-semibold text-foreground">Amount</Label>
                     <Input
                       id="common-pkgAmount"
                       type="number"
@@ -895,13 +875,13 @@ export default function Stage5() {
                       value={commonPkgAmount}
                       onChange={(e) => setCommonPkgAmount(e.target.value)}
                       placeholder="0.00"
-                      className="bg-white border-indigo-150 focus-visible:ring-indigo-500"
+                      className="bg-card border-input"
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="common-pkgGST" className="text-xs font-semibold text-slate-700">GST on Packaging</Label>
+                    <Label htmlFor="common-pkgGST" className="text-xs font-semibold text-foreground">GST on Packaging</Label>
                     <Select value={commonPkgGST} onValueChange={setCommonPkgGST}>
-                      <SelectTrigger id="common-pkgGST" className="bg-white border-indigo-150 focus-visible:ring-indigo-500">
+                      <SelectTrigger id="common-pkgGST" className="bg-card border-input">
                         <SelectValue placeholder="Select GST" />
                       </SelectTrigger>
                       <SelectContent>
@@ -914,13 +894,13 @@ export default function Stage5() {
                     </Select>
                   </div>
                   <div className="space-y-2">
-                    <Label className="text-xs font-semibold text-slate-700">Total Packaging / Forwarding</Label>
+                    <Label className="text-xs font-semibold text-foreground">Total Packaging / Forwarding</Label>
                     <Input
                       type="number"
                       step="0.01"
                       value={getPkgTotals(commonPkgAmount, commonPkgGST, selectedRecordIds.length).totalPkg.toFixed(2)}
                       readOnly
-                      className="bg-indigo-50/30 border-indigo-100 text-indigo-950 font-bold cursor-not-allowed"
+                      className="bg-muted/50 border-border text-foreground font-bold cursor-not-allowed"
                     />
                   </div>
                 </div>
@@ -929,32 +909,32 @@ export default function Stage5() {
 
             {/* PER-ITEM SECTIONS */}
             {selectedRecordIds.map((recordId) => {
-              const record = pending.find((r) => r.id === recordId);
+              const record = getSelectedRecord(recordId);
               if (!record) return null;
               const v = getVendorData(record);
               const data = bulkFormData[recordId] || {};
 
               return (
-                <div key={recordId} className="border border-indigo-100 rounded-xl p-4 bg-white shadow-2xs">
-                  <div className="mb-4 pb-3 border-b border-indigo-50/80">
-                    <div className="grid grid-cols-3 gap-2 text-sm">
-                      <div><strong className="text-indigo-950">Indent-No:</strong> <span className="font-bold text-indigo-950">{record.data.indentNumber}</span></div>
-                      <div><strong className="text-indigo-950">Item:</strong> <span className="font-bold text-indigo-950">{record.data.itemName}</span></div>
-                      <div><strong className="text-indigo-950">Qty:</strong> <span className="font-bold text-indigo-950">{record.data.quantity}</span></div>
+                <div key={recordId} className="border border-border rounded-xl p-4 bg-card">
+                  <div className="mb-4 pb-3 border-b border-border">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm">
+                      <div><strong className="text-foreground">Indent-No:</strong> <span className="font-bold text-foreground">{record.data.indentNumber}</span></div>
+                      <div><strong className="text-foreground">Item:</strong> <span className="font-bold text-foreground">{record.data.itemName}</span></div>
+                      <div><strong className="text-foreground">Qty:</strong> <span className="font-bold text-foreground">{record.data.quantity}</span></div>
                     </div>
-                    <div className="mt-1 text-xs text-slate-550">
-                      Vendor: <span className="font-bold text-indigo-950">{v.name}</span> | Rate: <span className="font-bold text-slate-700">₹{v.rate}</span>
+                    <div className="mt-1 text-xs text-muted-foreground">
+                      Vendor: <span className="font-bold text-foreground">{v.name}</span> | Rate: <span className="font-bold text-foreground">₹{v.rate}</span>
                     </div>
                   </div>
 
-                  {/* OTP orders waiting for this item: tick the ones this PO line covers */}
+                  {/* OTP orders waiting for this item */}
                   {(() => {
                     const rows = (otpDemand || []).filter((d) => otpMatches(record, d));
                     const selected = otpSelectedFor(recordId);
                     const lineQty = parseFloat(record.data.quantity) || 0;
                     if (otpDemand === null) {
                       return (
-                        <p className="mb-4 flex items-center gap-2 text-xs text-slate-500">
+                        <p className="mb-4 flex items-center gap-2 text-xs text-muted-foreground">
                           <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading OTP orders waiting for this item…
                         </p>
                       );
@@ -962,14 +942,14 @@ export default function Stage5() {
                     if (otpDemandError) return <p className="mb-4 text-xs text-red-600">OTP orders could not be loaded: {otpDemandError}</p>;
                     if (rows.length === 0) return null;
                     return (
-                      <div className="mb-4 rounded-lg border border-indigo-100">
-                        <div className="flex items-center justify-between gap-2 border-b border-indigo-50 bg-indigo-50/30 px-3 py-2">
-                          <p className="text-xs font-semibold text-indigo-950">OTP orders waiting for this item — tick the ones this PO covers</p>
-                          <p className={cn("text-xs font-bold", selected > lineQty ? "text-red-600" : "text-slate-600")}>
+                      <div className="mb-4 rounded-lg border border-border overflow-x-auto">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2">
+                          <p className="text-xs font-semibold text-foreground">OTP orders waiting for this item — tick the ones this PO covers</p>
+                          <p className={cn("text-xs font-bold", selected > lineQty ? "text-red-600" : "text-muted-foreground")}>
                             Selected {selected} of PO qty {lineQty}
                           </p>
                         </div>
-                        <div className="divide-y divide-indigo-50">
+                        <div className="divide-y divide-border">
                           {rows.map((d) => {
                             const k = otpKey(recordId, d);
                             const checked = k in otpPick;
@@ -987,11 +967,11 @@ export default function Stage5() {
                                   }
                                 />
                                 <div className="min-w-0">
-                                  <p className="font-semibold text-indigo-950">{d.orderNo} <span className="font-normal text-slate-500">CRM: {d.crmName || "-"}</span></p>
-                                  <p className="truncate text-slate-500">{d.companyName}</p>
+                                  <p className="font-semibold text-foreground">{d.orderNo} <span className="font-normal text-muted-foreground">CRM: {d.crmName || "-"}</span></p>
+                                  <p className="truncate text-muted-foreground">{d.companyName}</p>
                                 </div>
                                 <div className="flex items-center gap-2">
-                                  <span className="text-slate-500">Pending {d.pending}</span>
+                                  <span className="text-muted-foreground whitespace-nowrap">Pending {d.pending}</span>
                                   <Input
                                     type="number"
                                     min={1}
@@ -1011,9 +991,9 @@ export default function Stage5() {
                     );
                   })()}
 
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
                     <div className="space-y-2">
-                      <Label htmlFor={`${recordId}-basicValue`} className="text-xs font-semibold text-slate-700">
+                      <Label htmlFor={`${recordId}-basicValue`} className="text-xs font-semibold text-foreground">
                         Basic Value <span className="text-red-500">*</span>
                       </Label>
                       <Input
@@ -1022,12 +1002,12 @@ export default function Stage5() {
                         step="0.01"
                         value={data.basicValue || ""}
                         readOnly
-                        className="bg-indigo-50/20 border-indigo-100 text-indigo-950 font-semibold cursor-not-allowed"
+                        className="bg-muted/40 border-border text-foreground font-semibold cursor-not-allowed"
                       />
                     </div>
 
                     <div className="space-y-2">
-                      <Label htmlFor={`${recordId}-gst`}>
+                      <Label htmlFor={`${recordId}-gst`} className="text-xs font-semibold text-foreground">
                         GST <span className="text-red-500">*</span>
                       </Label>
                       <Select
@@ -1039,20 +1019,14 @@ export default function Stage5() {
                           if (val === "12%") taxRate = 0.12;
                           if (val === "18%") taxRate = 0.18;
                           if (val === "28%") taxRate = 0.28;
-
-                          const total = (basic + (basic * taxRate)).toFixed(2);
-
+                          const total = (basic + basic * taxRate).toFixed(2);
                           setBulkFormData((prev) => ({
                             ...prev,
-                            [recordId]: {
-                              ...prev[recordId],
-                              gst: val,
-                              totalWithTax: total
-                            },
-                          }))
+                            [recordId]: { ...prev[recordId], gst: val, totalWithTax: total },
+                          }));
                         }}
                       >
-                        <SelectTrigger id={`${recordId}-gst`} className="border-indigo-150 focus:ring-indigo-500">
+                        <SelectTrigger id={`${recordId}-gst`} className="border-input bg-card">
                           <SelectValue placeholder="Select GST" />
                         </SelectTrigger>
                         <SelectContent>
@@ -1065,18 +1039,18 @@ export default function Stage5() {
                     </div>
 
                     <div className="space-y-2">
-                      <Label className="text-xs font-semibold text-slate-700">Pkg/Fwd Share</Label>
+                      <Label className="text-xs font-semibold text-foreground">Pkg/Fwd Share</Label>
                       <Input
                         type="number"
                         step="0.01"
                         value={getPkgTotals(commonPkgAmount, commonPkgGST, selectedRecordIds.length).perItemPkgTotal.toFixed(2)}
                         readOnly
-                        className="bg-indigo-50/20 border-indigo-100 text-indigo-950 font-bold cursor-not-allowed"
+                        className="bg-muted/40 border-border text-foreground font-bold cursor-not-allowed"
                       />
                     </div>
 
                     <div className="space-y-2">
-                      <Label htmlFor={`${recordId}-totalWithTax`} className="text-xs font-semibold text-slate-700">
+                      <Label htmlFor={`${recordId}-totalWithTax`} className="text-xs font-semibold text-foreground">
                         Total With Tax <span className="text-red-500">*</span>
                       </Label>
                       <Input
@@ -1088,12 +1062,12 @@ export default function Stage5() {
                           getPkgTotals(commonPkgAmount, commonPkgGST, selectedRecordIds.length).perItemPkgTotal
                         ).toFixed(2)}
                         readOnly
-                        className="bg-indigo-50/30 border-indigo-100 text-indigo-950 font-bold cursor-not-allowed"
+                        className="bg-muted/50 border-border text-foreground font-bold cursor-not-allowed"
                       />
                     </div>
 
                     <div className="space-y-2">
-                      <Label htmlFor={`${recordId}-hsn`} className="text-xs font-semibold text-slate-700">
+                      <Label htmlFor={`${recordId}-hsn`} className="text-xs font-semibold text-foreground">
                         HSN <span className="text-red-500">*</span>
                       </Label>
                       <Input
@@ -1107,7 +1081,7 @@ export default function Stage5() {
                         }
                         required
                         placeholder="HSN Code"
-                        className="border-indigo-150 focus-visible:ring-indigo-500"
+                        className="border-input bg-card"
                       />
                     </div>
                   </div>
@@ -1115,41 +1089,41 @@ export default function Stage5() {
               );
             })}
 
-            {/* SHARED PO COPY - AT BOTTOM */}
-            <div className="border border-indigo-100 rounded-xl p-4 bg-indigo-50/15 shadow-2xs">
+            {/* SHARED PO COPY */}
+            <div className="border border-border rounded-xl p-4 bg-muted/20">
               <div className="space-y-2">
-                <Label className="text-sm font-bold text-indigo-950 uppercase tracking-wider">
+                <Label className="text-sm font-bold text-foreground uppercase tracking-wider">
                   PO Copy <span className="text-red-500">*</span>
-                  <span className="text-xs font-normal text-slate-500 ml-2">(applies to all items)</span>
+                  <span className="text-xs font-normal text-muted-foreground ml-2">(applies to all items)</span>
                 </Label>
                 <div>
                   <input
                     type="file"
                     accept=".pdf,.doc,.docx,.jpg,.jpeg,.png"
-                    onChange={(e) => handleCommonFileChange(e.target.files?.[0] || null)}
+                    onChange={(e) => setCommonPOCopy(e.target.files?.[0] || null)}
                     className="hidden"
                     id="common-file"
                   />
                   <label
                     htmlFor="common-file"
-                    className="flex items-center justify-center w-full p-4 border-2 border-dashed border-indigo-200 bg-white hover:border-indigo-400 hover:bg-indigo-50/10 transition-all rounded-xl cursor-pointer text-indigo-900 font-bold text-sm"
+                    className="flex items-center justify-center w-full p-4 border-2 border-dashed border-input bg-card hover:border-sidebar-primary hover:bg-accent/20 transition-all rounded-xl cursor-pointer text-foreground font-bold text-sm"
                   >
-                    <Upload className="w-4 h-4 mr-2 text-indigo-600" />
+                    <Upload className="w-4 h-4 mr-2 text-sidebar-primary" />
                     Upload PO copy
                   </label>
                   {commonPOCopy && (
-                    <div className="mt-2 p-2 bg-white border border-indigo-100 rounded-xl flex items-center justify-between text-sm text-indigo-950 font-medium shadow-2xs">
-                      <div className="flex items-center gap-2">
-                        <FileText className="w-4 h-4 text-indigo-650" />
-                        <span>{commonPOCopy?.name}</span>
-                        <span className="text-slate-500 font-medium">
-                          ({commonPOCopy ? (commonPOCopy.size / 1024).toFixed(1) : 0} KB)
+                    <div className="mt-2 p-2 bg-card border border-border rounded-xl flex items-center justify-between text-sm text-foreground font-medium">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FileText className="w-4 h-4 text-sidebar-primary shrink-0" />
+                        <span className="truncate">{commonPOCopy.name}</span>
+                        <span className="text-muted-foreground shrink-0">
+                          ({(commonPOCopy.size / 1024).toFixed(1)} KB)
                         </span>
                       </div>
                       <button
                         type="button"
-                        onClick={handleCommonFileRemove}
-                        className="text-slate-400 hover:text-red-600 transition-colors"
+                        onClick={() => setCommonPOCopy(null)}
+                        className="text-muted-foreground hover:text-red-600 transition-colors"
                       >
                         <X className="w-4 h-4" />
                       </button>
@@ -1160,13 +1134,13 @@ export default function Stage5() {
             </div>
           </form>
 
-          <DialogFooter className="flex-shrink-0 border-t border-indigo-100 p-4 gap-2">
-            <Button type="button" variant="outline" onClick={() => setOpen(false)} className="border-indigo-100 hover:bg-indigo-50/50 hover:text-indigo-600">
+          <DialogFooter className="shrink-0 border-t border-border p-4 gap-2">
+            <Button type="button" variant="outline" onClick={() => setOpen(false)}>
               Cancel
             </Button>
             <Button
               onClick={handleBulkSubmit}
-              className="bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-bold shadow-md shadow-indigo-200 px-6 py-2.5 h-auto rounded-lg"
+              className="bg-sidebar-primary hover:bg-sidebar-primary/90 text-sidebar-primary-foreground font-bold px-6"
               disabled={
                 isSubmitting ||
                 selectedRecordIds.length === 0 ||
@@ -1191,48 +1165,46 @@ export default function Stage5() {
         </DialogContent>
       </Dialog>
 
-      {/* Admin: Edit History PO group modal — every indent under this PO Number, same
-          shape as the Bulk PO creation form above. */}
+      {/* Admin: Edit History PO group modal */}
       <Dialog open={openEditModal} onOpenChange={setOpenEditModal}>
-        <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col p-0 overflow-hidden border-none shadow-2xl rounded-xl border border-indigo-150">
-          <div className="bg-gradient-to-r from-slate-900 to-indigo-950 px-6 py-4 flex flex-col gap-1 flex-shrink-0">
-            <DialogTitle className="text-white text-lg font-bold">
+        <DialogContent className="w-[95vw] sm:max-w-4xl max-h-[92vh] flex flex-col p-0 overflow-hidden border border-border shadow-2xl rounded-xl bg-card">
+          <div className="bg-slate-900 px-4 sm:px-6 py-4 flex flex-col gap-1 shrink-0">
+            <DialogTitle className="text-white text-base sm:text-lg font-bold">
               Edit PO {editGroupPoNumber} ({editGroupItems.length} item{editGroupItems.length === 1 ? "" : "s"})
             </DialogTitle>
-            <p className="text-slate-400 text-xs">Every indent under this PO Number — Basic Value edits also update Update-3-Vendors' rate</p>
+            <p className="text-slate-300 text-xs">Every indent under this PO Number — Basic Value edits also update Update-3-Vendors&apos; rate</p>
           </div>
 
           {isLoadingEditGroup ? (
-            <div className="flex flex-col items-center justify-center py-24 text-slate-500">
-              <Loader2 className="w-8 h-8 animate-spin mb-3 text-indigo-600" />
+            <div className="flex flex-col items-center justify-center py-24 text-muted-foreground">
+              <Loader2 className="w-8 h-8 animate-spin mb-3 text-sidebar-primary" />
               <p className="font-medium">Loading PO group...</p>
             </div>
           ) : (
             <>
-              <div className="flex-1 overflow-y-auto space-y-6 p-6">
-                {/* SHARED PACKAGING/FORWARDING SECTION */}
-                <div className="border border-indigo-100 rounded-xl p-4 bg-amber-50/15 shadow-2xs">
+              <div className="flex-1 overflow-y-auto space-y-5 p-4 sm:p-6">
+                <div className="border border-border rounded-xl p-4 bg-amber-50/30">
                   <div className="space-y-3">
-                    <Label className="text-sm font-bold text-indigo-950 uppercase tracking-wider">
+                    <Label className="text-sm font-bold text-foreground uppercase tracking-wider">
                       Packaging / Forwarding
-                      <span className="text-xs font-normal text-slate-500 ml-2">(applies to all items, divided equally)</span>
+                      <span className="text-xs font-normal text-muted-foreground ml-2">(applies to all items, divided equally)</span>
                     </Label>
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                       <div className="space-y-2">
-                        <Label className="text-xs font-semibold text-slate-700">Amount</Label>
+                        <Label className="text-xs font-semibold text-foreground">Amount</Label>
                         <Input
                           type="number"
                           step="0.01"
                           value={editGroupPkgAmount}
                           onChange={(e) => setEditGroupPkgAmount(e.target.value)}
                           placeholder="0.00"
-                          className="bg-white border-indigo-150 focus-visible:ring-indigo-500"
+                          className="bg-card border-input"
                         />
                       </div>
                       <div className="space-y-2">
-                        <Label className="text-xs font-semibold text-slate-700">GST on Packaging</Label>
+                        <Label className="text-xs font-semibold text-foreground">GST on Packaging</Label>
                         <Select value={editGroupPkgGST} onValueChange={setEditGroupPkgGST}>
-                          <SelectTrigger className="bg-white border-indigo-150 focus-visible:ring-indigo-500">
+                          <SelectTrigger className="bg-card border-input">
                             <SelectValue placeholder="Select GST" />
                           </SelectTrigger>
                           <SelectContent>
@@ -1245,37 +1217,36 @@ export default function Stage5() {
                         </Select>
                       </div>
                       <div className="space-y-2">
-                        <Label className="text-xs font-semibold text-slate-700">Total Packaging / Forwarding</Label>
+                        <Label className="text-xs font-semibold text-foreground">Total Packaging / Forwarding</Label>
                         <Input
                           type="number"
                           step="0.01"
                           value={getPkgTotals(editGroupPkgAmount, editGroupPkgGST, editGroupItems.length || 1).totalPkg.toFixed(2)}
                           readOnly
-                          className="bg-indigo-50/30 border-indigo-100 text-indigo-950 font-bold cursor-not-allowed"
+                          className="bg-muted/50 border-border text-foreground font-bold cursor-not-allowed"
                         />
                       </div>
                     </div>
                   </div>
                 </div>
 
-                {/* PER-ITEM SECTIONS */}
                 {editGroupItems.map((item) => (
-                  <div key={item.indentNo} className="border border-indigo-100 rounded-xl p-4 bg-white shadow-2xs">
-                    <div className="mb-4 pb-3 border-b border-indigo-50/80">
-                      <div className="grid grid-cols-3 gap-2 text-sm">
-                        <div><strong className="text-indigo-950">Indent-No:</strong> <span className="font-bold text-indigo-950">{item.indentNo}</span></div>
-                        <div><strong className="text-indigo-950">Item:</strong> <span className="font-bold text-indigo-950">{item.itemName}</span></div>
-                        <div><strong className="text-indigo-950">Qty:</strong> <span className="font-bold text-indigo-950">{item.quantity}</span></div>
+                  <div key={item.indentNo} className="border border-border rounded-xl p-4 bg-card">
+                    <div className="mb-4 pb-3 border-b border-border">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm">
+                        <div><strong className="text-foreground">Indent-No:</strong> <span className="font-bold text-foreground">{item.indentNo}</span></div>
+                        <div><strong className="text-foreground">Item:</strong> <span className="font-bold text-foreground">{item.itemName}</span></div>
+                        <div><strong className="text-foreground">Qty:</strong> <span className="font-bold text-foreground">{item.quantity}</span></div>
                       </div>
-                      <div className="mt-1 text-xs text-slate-550">
-                        Vendor: <span className="font-bold text-indigo-950">{item.vendorName}</span>
-                        {" | "}Current Rate: <span className="font-bold text-slate-700">₹{item.vendorRate ?? "-"}</span>
+                      <div className="mt-1 text-xs text-muted-foreground">
+                        Vendor: <span className="font-bold text-foreground">{item.vendorName}</span>
+                        {" | "}Current Rate: <span className="font-bold text-foreground">₹{item.vendorRate ?? "-"}</span>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
                       <div className="space-y-2">
-                        <Label className="text-xs font-semibold text-slate-700">
+                        <Label className="text-xs font-semibold text-foreground">
                           Basic Value <span className="text-red-500">*</span>
                         </Label>
                         <Input
@@ -1283,22 +1254,22 @@ export default function Stage5() {
                           step="0.01"
                           value={item.basicValue}
                           onChange={(e) => updateEditGroupItem(item.indentNo, "basicValue", e.target.value)}
-                          className="border-indigo-150 focus-visible:ring-indigo-500"
+                          className="border-input bg-card"
                         />
-                        <p className="text-[10px] text-slate-500">
+                        <p className="text-[10px] text-muted-foreground">
                           New rate: ₹{item.quantity > 0 ? ((parseFloat(item.basicValue) || 0) / item.quantity).toFixed(2) : "-"}
                         </p>
                       </div>
 
                       <div className="space-y-2">
-                        <Label className="text-xs font-semibold text-slate-700">
+                        <Label className="text-xs font-semibold text-foreground">
                           GST <span className="text-red-500">*</span>
                         </Label>
                         <Select
                           value={item.gst}
                           onValueChange={(val) => updateEditGroupItem(item.indentNo, "gst", val)}
                         >
-                          <SelectTrigger className="border-indigo-150 focus:ring-indigo-500">
+                          <SelectTrigger className="border-input bg-card">
                             <SelectValue placeholder="Select GST" />
                           </SelectTrigger>
                           <SelectContent>
@@ -1311,45 +1282,44 @@ export default function Stage5() {
                       </div>
 
                       <div className="space-y-2">
-                        <Label className="text-xs font-semibold text-slate-700">Pkg/Fwd Share</Label>
+                        <Label className="text-xs font-semibold text-foreground">Pkg/Fwd Share</Label>
                         <Input
                           type="number"
                           step="0.01"
                           value={getPkgTotals(editGroupPkgAmount, editGroupPkgGST, editGroupItems.length || 1).perItemPkgTotal.toFixed(2)}
                           readOnly
-                          className="bg-indigo-50/20 border-indigo-100 text-indigo-950 font-bold cursor-not-allowed"
+                          className="bg-muted/40 border-border text-foreground font-bold cursor-not-allowed"
                         />
                       </div>
 
                       <div className="space-y-2">
-                        <Label className="text-xs font-semibold text-slate-700">Total With Tax</Label>
+                        <Label className="text-xs font-semibold text-foreground">Total With Tax</Label>
                         <Input
                           type="number"
                           step="0.01"
                           value={previewTotalWithTax(item.basicValue, item.gst).toFixed(2)}
                           readOnly
-                          className="bg-indigo-50/30 border-indigo-100 text-indigo-950 font-bold cursor-not-allowed"
+                          className="bg-muted/50 border-border text-foreground font-bold cursor-not-allowed"
                         />
                       </div>
                     </div>
                   </div>
                 ))}
 
-                {/* SHARED PO COPY */}
-                <div className="border border-indigo-100 rounded-xl p-4 bg-indigo-50/15 shadow-2xs">
+                <div className="border border-border rounded-xl p-4 bg-muted/20">
                   <div className="space-y-2">
-                    <Label className="text-sm font-bold text-indigo-950 uppercase tracking-wider">
+                    <Label className="text-sm font-bold text-foreground uppercase tracking-wider">
                       PO Copy
-                      <span className="text-xs font-normal text-slate-500 ml-2">(applies to all items)</span>
+                      <span className="text-xs font-normal text-muted-foreground ml-2">(applies to all items)</span>
                     </Label>
                     <Input
                       type="file"
                       accept=".pdf,.doc,.docx,.jpg,.jpeg,.png"
                       onChange={(e) => setEditGroupPoCopy(e.target.files?.[0] || editGroupPoCopy)}
-                      className="h-9 text-sm bg-white"
+                      className="h-9 text-sm bg-card"
                     />
                     {typeof editGroupPoCopy === "string" && editGroupPoCopy && (
-                      <a href={editGroupPoCopy} target="_blank" rel="noopener noreferrer" className="text-xs text-indigo-600 hover:underline">
+                      <a href={editGroupPoCopy} target="_blank" rel="noopener noreferrer" className="text-xs text-sidebar-primary hover:underline">
                         View current PO Copy
                       </a>
                     )}
@@ -1357,17 +1327,14 @@ export default function Stage5() {
                 </div>
               </div>
 
-              <DialogFooter className="flex-shrink-0 border-t border-indigo-100 p-4 gap-2">
+              <DialogFooter className="shrink-0 border-t border-border p-4 gap-2">
                 <Button type="button" variant="outline" onClick={() => setOpenEditModal(false)} disabled={isSavingEdit}>
                   Cancel
                 </Button>
                 <Button
                   onClick={handleSaveEditGroupHistory}
-                  disabled={
-                    isSavingEdit ||
-                    editGroupItems.some((it) => !it.basicValue || !it.gst)
-                  }
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
+                  disabled={isSavingEdit || editGroupItems.some((it) => !it.basicValue || !it.gst)}
+                  className="bg-sidebar-primary hover:bg-sidebar-primary/90 text-sidebar-primary-foreground font-bold"
                 >
                   {isSavingEdit ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : null}
                   Save Changes

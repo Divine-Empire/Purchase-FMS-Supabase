@@ -2,232 +2,149 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/utils/supabase/server";
 import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
-import { canViewPurchaserRecord, sortByIndentNumber, isWarrantyExpiringSoon } from "@/lib/utils";
+import { canViewPurchaserRecord } from "@/lib/utils";
 
-// Pending here is the stage's big list (thousands of serials awaiting a claim decision —
-// unlike Tally Entry, where Pending was small and History was the big one). The
-// underlying Supabase fetch (all `pfms_serial-number` rows with plannedWarrantyClaim set)
-// is unavoidable without a DB-side anti-join/view, but building full display objects for
-// and sending all of them on every load was the bulk of the actual cost. This paginates
-// the *response*: purchaser-visibility, cancellation, search and the expiring-only filter
-// all now run server-side before slicing to `limit` (default 100, opens to 200 once a
-// search/expiring filter is applied) — ClosurePending/History stay as one-shot fetches
-// since their source table (`pfms_warranty-claim`, one row per filed claim) is small.
+function escapeLike(value: string) {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+function mapPendingRow(r: any) {
+  return {
+    id: r.id,
+    data: {
+      indentNo: r.indentNo || "",
+      liftNo: r.liftNo || "",
+      serialCode: r.serialCode || "",
+      serialNo: r.serialNo || "",
+      vendorName: r.vendorName || "-",
+      itemName: r.itemName || "-",
+      invoiceDate: r.invoiceDate || "",
+      invoiceNo: r.invoiceNo || "",
+      invoiceCopy: r.invoiceCopy || "",
+      warrantyEnd: r.warrantyEnd || "",
+      planned: r.planned || "",
+      actual: null,
+      purchaser: r.purchaser || null,
+      warehouseLocation: r.warehouseLocation || "",
+    },
+  };
+}
+
+function mapClaimRow(r: any) {
+  return {
+    id: r.id,
+    data: {
+      timestamp: r.timestamp,
+      indentNo: r.indentNo || "",
+      liftNo: r.liftNo || "",
+      serialCode: r.serialCode || "",
+      serialNo: r.serialNo || "",
+      qty: 1,
+      invoiceNo: r.invoiceNo || "",
+      issueDescription: r.issueDescription || "",
+      invoiceCopy: r.invoiceCopy || "",
+      photoVideo: r.photoVideo || "",
+      claimType: r.claimType || "",
+      status: r.status || "Pending",
+      claimedBy: r.claimedBy || "",
+      plannedClosure: r.plannedClosure || "",
+      closureDate: r.closureDate || "",
+      remarks: r.remarks || "",
+      vendorName: r.vendorName || "-",
+      itemName: r.itemName || "-",
+      warrantyEnd: r.warrantyEnd || "",
+      invoiceDate: r.invoiceDate || "",
+      planned: r.planned || "",
+      actual: r.actual || "",
+      purchaser: r.purchaser || null,
+      warehouseLocation: r.warehouseLocation || "",
+    },
+  };
+}
+
+// Server-paginated via pfms_warranty_claim_counts / pfms_warranty_claim_pending_page /
+// pfms_warranty_claim_claims_page RPCs (replaces 16+ sequential PostgREST fetches).
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
-    const page = Math.max(0, parseInt(searchParams.get("page") || "0", 10) || 0);
-    const search = (searchParams.get("search") || "").toLowerCase().trim();
+    const rawTab = searchParams.get("tab") || "pending";
+    const tab =
+      rawTab === "closurePending"
+        ? "closurePending"
+        : rawTab === "history"
+          ? "history"
+          : "pending";
+    const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10) || 1);
+    const pageSize = Math.min(200, Math.max(1, parseInt(searchParams.get("pageSize") || "25", 10) || 25));
+    const search = (searchParams.get("search") || "").trim();
+    const escapedSearch = search ? escapeLike(search) : "";
     const expiringOnly = searchParams.get("expiringOnly") === "true";
     const locationFilter = searchParams.get("location") || "All";
-    const sortDir = searchParams.get("sort") === "desc" ? "desc" : "asc";
-    const hasPendingFilter = !!search || expiringOnly;
-    const limit = hasPendingFilter ? 200 : 100;
+    const sortDesc = searchParams.get("sort") === "desc";
     const role = searchParams.get("role");
-    const records = searchParams.get("records");
+    const records = searchParams.get("records") || "ALL";
+    const offset = (page - 1) * pageSize;
 
-    // 1. Fetch pending serials (plannedWarrantyClaim is not null, left-join warranty-claim and check null)
-    const serials: any[] = [];
-    let dbPage = 0;
-    const dbPageSize = 1000;
-    let hasMore = true;
-    while (hasMore) {
-      const { data: pageSerials, error: pageError } = await supabase
-        .from("pfms_serial-number")
-        .select(`
-          *,
-          warrantyClaim:"pfms_warranty-claim" (
-            id
-          ),
-          lift:pfms_lift!inner (
-            liftNo,
-            indent:pfms_indent_generation!inner (
-              indentNo,
-              itemName,
-              purchaser,
-              warehouseLocation,
-              negotiation:pfms_negotiation (
-                selectedVendorName
-              )
-            ),
-            materialReceived:"pfms_material-received" (
-              invoiceDate,
-              invoiceNumber,
-              billAttachment
-            )
-          )
-        `)
-        .not("plannedWarrantyClaim", "is", null)
-        .range(dbPage * dbPageSize, (dbPage + 1) * dbPageSize - 1) as any;
+    const countsPromise = supabase.rpc("pfms_warranty_claim_counts", {
+      p_role: role,
+      p_access: records,
+      p_location: locationFilter,
+      p_search: escapedSearch || null,
+      p_expiring_only: expiringOnly,
+    });
 
-      if (pageError) throw pageError;
-      if (!pageSerials || pageSerials.length === 0) {
-        hasMore = false;
-      } else {
-        serials.push(...pageSerials);
-        if (pageSerials.length < dbPageSize) {
-          hasMore = false;
-        } else {
-          dbPage++;
-        }
-      }
-    }
+    const pagePromise =
+      tab === "pending"
+        ? supabase.rpc("pfms_warranty_claim_pending_page", {
+            p_role: role,
+            p_access: records,
+            p_location: locationFilter,
+            p_search: escapedSearch || null,
+            p_expiring_only: expiringOnly,
+            p_sort_desc: sortDesc,
+            p_limit: pageSize,
+            p_offset: offset,
+          })
+        : supabase.rpc("pfms_warranty_claim_claims_page", {
+            p_status: tab === "closurePending" ? "pending" : "closure",
+            p_role: role,
+            p_access: records,
+            p_location: locationFilter,
+            p_search: escapedSearch || null,
+            p_sort_desc: sortDesc,
+            p_limit: pageSize,
+            p_offset: offset,
+          });
 
-    const pending = [];
-    for (const s of (serials || [])) {
-      const hasClaim = Array.isArray(s.warrantyClaim) ? s.warrantyClaim.length > 0 : !!s.warrantyClaim;
-      if (!hasClaim) {
-        const lift = s.lift || {};
-        const indent = lift.indent || {};
-        const negotiation = Array.isArray(indent.negotiation) ? (indent.negotiation[0] || {}) : (indent.negotiation || {});
-        const matRecd = Array.isArray(lift.materialReceived)
-          ? (lift.materialReceived[0] || {})
-          : (lift.materialReceived || {});
+    const [countsRes, pageRes] = await Promise.all([countsPromise, pagePromise]);
+    if (countsRes.error) throw countsRes.error;
+    if (pageRes.error) throw pageRes.error;
 
-        const data = {
-          indentNo: indent.indentNo || "",
-          liftNo: s.liftNo || "",
-          serialCode: s.qrLink || "",
-          serialNo: s.serialNo || "",
-          vendorName: negotiation.selectedVendorName || "-",
-          itemName: indent.itemName || "-",
-          invoiceDate: matRecd.invoiceDate || "",
-          invoiceNo: matRecd.invoiceNumber || "",
-          invoiceCopy: matRecd.billAttachment || "",
-          warrantyEnd: s.warrantyExpiry || "",
-          planned: s.plannedWarrantyClaim || "",
-          actual: null,
-          purchaser: indent.purchaser || null,
-          warehouseLocation: indent.warehouseLocation || "",
-        };
+    const c = Array.isArray(countsRes.data) ? countsRes.data[0] : countsRes.data;
+    const pendingCount = Number(c?.pending_count || 0);
+    const closurePendingCount = Number(c?.closure_pending_count || 0);
+    const historyCount = Number(c?.history_count || 0);
 
-        if (!canViewPurchaserRecord(data.purchaser, records, role)) continue;
+    const mapper = tab === "pending" ? mapPendingRow : mapClaimRow;
+    const rows = (pageRes.data || [])
+      .map(mapper)
+      .filter((row: any) => canViewPurchaserRecord(row.data.purchaser, records, role));
 
-        pending.push({ id: `pending_${s.serialNo}`, data });
-      }
-    }
-
-    // 2. Fetch claims (Closure Pending and History)
-    const { data: claims, error: claimError } = await supabase
-      .from("pfms_warranty-claim")
-      .select(`
-        *,
-        serialNumber:"pfms_serial-number"!inner (
-          liftNo,
-          qrLink,
-          warrantyExpiry,
-          lift:pfms_lift!inner (
-            indent:pfms_indent_generation!inner (
-              itemName,
-              purchaser,
-              warehouseLocation,
-              negotiation:pfms_negotiation (
-                selectedVendorName
-              )
-            ),
-            materialReceived:"pfms_material-received" (
-              invoiceDate
-            )
-          )
-        )
-      `) as any;
-
-    if (claimError) throw claimError;
-
-    const closurePending = [];
-    const history = [];
-
-    for (const claim of (claims || [])) {
-      const serial = claim.serialNumber || {};
-      const lift = serial.lift || {};
-      const indent = lift.indent || {};
-      const negotiation = Array.isArray(indent.negotiation) ? (indent.negotiation[0] || {}) : (indent.negotiation || {});
-
-      const matRecd = Array.isArray(lift.materialReceived)
-        ? (lift.materialReceived[0] || {})
-        : (lift.materialReceived || {});
-
-      const itemData = {
-        timestamp: claim.timestamp,
-        indentNo: claim.invoiceNo || indent.indentNo || "",
-        liftNo: serial.liftNo || "",
-        serialCode: serial.qrLink || "",
-        serialNo: claim.serialNo || "",
-        qty: 1,
-        invoiceNo: claim.invoiceNo || "",
-        issueDescription: claim.issueDescription || "",
-        invoiceCopy: claim.invoiceCopy || "",
-        photoVideo: claim.photoVideo || "",
-        claimType: claim.claimType || "",
-        status: claim.status || "Pending",
-        claimedBy: claim.claimedBy || "",
-        plannedClosure: claim.plannedClosure || "",
-        closureDate: claim.closureDate || "",
-        remarks: claim.remarks || "",
-        vendorName: negotiation.selectedVendorName || "-",
-        itemName: indent.itemName || "-",
-        warrantyEnd: serial.warrantyExpiry || "",
-        invoiceDate: matRecd.invoiceDate || "",
-        planned: claim.plannedClosure || "",
-        actual: claim.closureDate || "",
-        purchaser: indent.purchaser || null,
-        warehouseLocation: indent.warehouseLocation || "",
-      };
-
-      const mappedRecord = {
-        id: claim.id,
-        data: itemData
-      };
-
-      if (claim.status?.toLowerCase() === "pending") {
-        closurePending.push(mappedRecord);
-      } else if (claim.status?.toLowerCase() === "closure") {
-        history.push(mappedRecord);
-      }
-    }
-
-    // Fetch cancellations
-    const { data: cancelledList } = await supabase
-      .from("pfms_order-cancellation")
-      .select("indentNo");
-    const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-    const filteredClosurePending = closurePending.filter((row: any) => !cancelledNos.has(row.data.indentNo));
-
-    // Pending: cancellation + search + expiring-only filters, sorted, then paged
-    // server-side — this is the stage's big list (thousands of serials), so only a
-    // `limit`-sized slice (default 100, 200 once search/expiring is applied) is ever
-    // built into full row objects and sent over the wire.
-    let filteredPending = pending.filter((row: any) => !cancelledNos.has(row.data.indentNo));
-    if (locationFilter !== "All") {
-      filteredPending = filteredPending.filter((r: any) => r.data.warehouseLocation === locationFilter);
-    }
-    if (search) {
-      filteredPending = filteredPending.filter((r: any) =>
-        String(r.data.indentNo || "").toLowerCase().includes(search) ||
-        String(r.data.itemName || "").toLowerCase().includes(search) ||
-        String(r.data.vendorName || "").toLowerCase().includes(search) ||
-        String(r.data.serialNo || "").toLowerCase().includes(search) ||
-        String(r.data.invoiceNo || "").toLowerCase().includes(search)
-      );
-    }
-    if (expiringOnly) {
-      filteredPending = filteredPending.filter((r: any) => isWarrantyExpiringSoon(r.data.warrantyEnd));
-    }
-    filteredPending = sortByIndentNumber(filteredPending, sortDir);
-
-    const pendingTotalCount = filteredPending.length;
-    const pageStart = page * limit;
-    const pagedPending = filteredPending.slice(pageStart, pageStart + limit);
+    const totalCount =
+      tab === "pending"
+        ? pendingCount
+        : tab === "closurePending"
+          ? closurePendingCount
+          : historyCount;
 
     return NextResponse.json({
       success: true,
-      pending: pagedPending,
-      pendingTotalCount,
-      closurePending: filteredClosurePending,
-      history
+      data: rows,
+      totalCount,
+      pendingCount,
+      closurePendingCount,
+      historyCount,
     });
-
   } catch (error: any) {
     console.error("Error in warranty-claim GET:", error);
     return NextResponse.json({ success: false, error: error.message }, { status: 500 });

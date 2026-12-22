@@ -85,18 +85,18 @@ function cleanVendorName(name: string) {
 function findBestVendorMatch(negName: string, validMasters: any[]) {
   const nameLower = negName.trim().toLowerCase();
 
-  let best = validMasters.find((m: any) => m["Vendor List"]?.trim().toLowerCase() === nameLower);
+  let best = validMasters.find((m: any) => m.vendor_name?.trim().toLowerCase() === nameLower);
   if (best) return best;
 
   const cleanNeg = cleanVendorName(negName);
   if (!cleanNeg) return null;
 
-  best = validMasters.find((m: any) => cleanVendorName(m["Vendor List"]) === cleanNeg);
+  best = validMasters.find((m: any) => cleanVendorName(m.vendor_name) === cleanNeg);
   if (best) return best;
 
   if (cleanNeg.length >= 6) {
     best = validMasters.find((m: any) => {
-      const cleanMaster = cleanVendorName(m["Vendor List"]);
+      const cleanMaster = cleanVendorName(m.vendor_name);
       return cleanMaster && cleanMaster.length >= 6 &&
         (cleanMaster.includes(cleanNeg) || cleanNeg.includes(cleanMaster));
     });
@@ -104,7 +104,7 @@ function findBestVendorMatch(negName: string, validMasters: any[]) {
   }
 
   best = validMasters.find((m: any) => {
-    const cleanMaster = cleanVendorName(m["Vendor List"]);
+    const cleanMaster = cleanVendorName(m.vendor_name);
     if (!cleanMaster || cleanMaster.length < 8 || cleanNeg.length < 8) return false;
     return cleanMaster.substring(0, 8) === cleanNeg.substring(0, 8);
   });
@@ -289,7 +289,7 @@ async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
       ? ltoSupabase.from("lto_items").select(`item_code, item_name, ${COMMON_FIELDS_EMBED}`).in("item_name", itemNames)
       : Promise.resolve({ data: [] as any[] }),
     vendorNames.length
-      ? supabase.from("pfms_vendor-master").select('"Vendor Code", "Vendor List"')
+      ? supabase.from("pfms_vendor-master").select("vendor_code, vendor_name")
       : Promise.resolve({ data: [] as any[] }),
   ]);
 
@@ -305,17 +305,17 @@ async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
 
   const vendorCodeMap: Record<string, string> = {};
   const validMasters = (vendorsMaster || []).filter(
-    (m: any) => m["Vendor Code"] && m["Vendor Code"] !== "null" && m["Vendor Code"] !== ""
+    (m: any) => m.vendor_code && m.vendor_code !== "null" && m.vendor_code !== ""
   );
   validMasters.forEach((row: any) => {
-    const name = row["Vendor List"]?.trim();
-    const code = row["Vendor Code"]?.trim();
+    const name = row.vendor_name?.trim();
+    const code = row.vendor_code?.trim();
     if (name && code) vendorCodeMap[name] = code;
   });
   for (const vendorName of vendorNames) {
     if (!vendorCodeMap[vendorName]) {
       const match = findBestVendorMatch(vendorName, validMasters);
-      if (match) vendorCodeMap[vendorName] = match["Vendor Code"].trim();
+      if (match) vendorCodeMap[vendorName] = match.vendor_code.trim();
     }
   }
 

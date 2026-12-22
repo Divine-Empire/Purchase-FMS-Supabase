@@ -50,7 +50,9 @@ import {
   CalendarOff,
   Pencil,
   ChevronsUpDown,
-  Check
+  Check,
+  ChevronLeft,
+  ChevronRight
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn, minutesToDHM, dhmToMinutes, formatDurationShort } from "@/lib/utils";
@@ -186,6 +188,12 @@ interface VendorRecord {
   id: string;
   vendorCode: string;
   vendorName: string;
+  gstNumber: string;
+  contactNumber: string;
+  emailId: string;
+  createdAt: string;
+  updatedAt: string;
+  updatedBy: string;
 }
 
 // Maps the URL sub-stage slug (see lib/constants.ts MASTER_SUB_STAGES, and the
@@ -210,7 +218,7 @@ const SUBSTAGE_SECTION: Record<string, string> = {
 };
 
 export default function DropdownsMaster({ substage }: { substage?: string }) {
-  const { role, isLoading: authLoading } = useAuth();
+  const { role, fullName, isLoading: authLoading } = useAuth();
   const [data, setData] = useState<any>({});
   const [isLoading, setIsLoading] = useState(true);
   // Which sub-stages' data has already been fetched at least once — drives the lazy,
@@ -260,7 +268,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
   const [itemCategoryOptions, setItemCategoryOptions] = useState<string[]>([]);
   const itemCategoriesLoadedRef = useRef(false);
   const [vendorsPage, setVendorsPage] = useState(1);
-  const pageSize = 50;
+  const [pageSize, setPageSize] = useState(50);
 
   // Add Dropdown Value modal
   const [openDropdownModal, setOpenDropdownModal] = useState(false);
@@ -284,12 +292,14 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
   const [isSavingItem, setIsSavingItem] = useState(false);
 
   const [openVendorModal, setOpenVendorModal] = useState(false);
-  const [newVendor, setNewVendor] = useState({ vendorCode: "", vendorName: "" });
+  const [newVendor, setNewVendor] = useState({ vendorName: "", gstNumber: "", contactNumber: "", emailId: "" });
   const [addVendorError, setAddVendorError] = useState("");
+  const [previewedVendorCode, setPreviewedVendorCode] = useState("");
+  const [isPreviewingVendorCode, setIsPreviewingVendorCode] = useState(false);
 
   // Edit Vendor Modal
   const [openEditVendorModal, setOpenEditVendorModal] = useState(false);
-  const [editingVendor, setEditingVendor] = useState({ id: "", vendorCode: "", vendorName: "" });
+  const [editingVendor, setEditingVendor] = useState({ id: "", vendorCode: "", vendorName: "", gstNumber: "", contactNumber: "", emailId: "" });
   const [isSavingVendor, setIsSavingVendor] = useState(false);
 
   // Modal for Holidays (add/edit)
@@ -582,10 +592,36 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
     return () => clearTimeout(timer);
   }, [openItemModal, addItemFinalCategory]);
 
+  // Live preview of the vendor_code the DB trigger would assign (current_max+1), purely
+  // informational — same pattern/guarantee as the item-code preview above: the real code is
+  // (re)computed atomically on the server at submit time, so this can't cause or see a
+  // duplicate even if someone else saves a vendor first.
+  useEffect(() => {
+    if (!openVendorModal) {
+      setPreviewedVendorCode("");
+      setIsPreviewingVendorCode(false);
+      return;
+    }
+    setIsPreviewingVendorCode(true);
+    (async () => {
+      try {
+        const res = await fetch("/api/dropdowns?previewVendorCode=1");
+        const json = await res.json();
+        setPreviewedVendorCode(json.success ? json.vendorCode : "");
+      } catch (err) {
+        console.error("Error previewing vendor code:", err);
+        setPreviewedVendorCode("");
+      } finally {
+        setIsPreviewingVendorCode(false);
+      }
+    })();
+  }, [openVendorModal]);
+
   const filteredVendors = useMemo(() => {
     const rawList: VendorRecord[] = data.vendors || [];
-    // Reverse the list so newly inserted vendors appear first
-    const vendorsList = [...rawList].reverse();
+    const vendorsList = [...rawList].sort((a, b) =>
+      (a.vendorName || "").localeCompare(b.vendorName || "", undefined, { sensitivity: "base" })
+    );
 
     if (!vendorsSearch.trim()) return vendorsList;
     const lower = vendorsSearch.toLowerCase();
@@ -923,6 +959,10 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
   };
 
   // Actions - Vendors
+  const GST_PATTERN = /^\d{2}[A-Z]{5}\d{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+  const CONTACT_PATTERN = /^\d{10}$/;
+  const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
   const handleAddVendor = async () => {
     setAddVendorError("");
 
@@ -930,31 +970,26 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
       setAddVendorError("Vendor Name is required.");
       return;
     }
-
-    if (!newVendor.vendorCode.trim()) {
-      setAddVendorError("Vendor Code is required.");
+    if (!GST_PATTERN.test(newVendor.gstNumber.trim().toUpperCase())) {
+      setAddVendorError("A valid 15-character GST number is required.");
+      return;
+    }
+    if (!CONTACT_PATTERN.test(newVendor.contactNumber.trim())) {
+      setAddVendorError("A valid 10-digit contact number is required.");
+      return;
+    }
+    if (newVendor.emailId.trim() && !EMAIL_PATTERN.test(newVendor.emailId.trim())) {
+      setAddVendorError("Invalid email address.");
       return;
     }
 
-    // Duplicate Check: Vendor Name
+    // Duplicate Check: Vendor Name (the DB's own unique constraint is still the final guard)
     const existingVendors: VendorRecord[] = data.vendors || [];
     const isDuplicate = existingVendors.some(
       (vendor) => vendor.vendorName.trim().toLowerCase() === newVendor.vendorName.trim().toLowerCase()
     );
-
     if (isDuplicate) {
       setAddVendorError(`Vendor "${newVendor.vendorName}" already exists.`);
-      return;
-    }
-
-    // Duplicate Check: Vendor Code
-    const isCodeDuplicate = existingVendors.some(
-      (vendor) =>
-        vendor.vendorCode &&
-        vendor.vendorCode.trim().toLowerCase() === newVendor.vendorCode.trim().toLowerCase()
-    );
-    if (isCodeDuplicate) {
-      setAddVendorError(`Vendor code "${newVendor.vendorCode}" is already assigned to another vendor.`);
       return;
     }
 
@@ -964,14 +999,17 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "addVendor",
-          vendorCode: newVendor.vendorCode,
           vendorName: newVendor.vendorName,
+          gstNumber: newVendor.gstNumber,
+          contactNumber: newVendor.contactNumber,
+          emailId: newVendor.emailId,
+          updatedBy: fullName,
         }),
       });
       const json = await res.json();
       if (json.success) {
-        toast.success("Vendor added successfully");
-        setNewVendor({ vendorCode: "", vendorName: "" });
+        toast.success(`Vendor added successfully — code ${json.vendorCode}`);
+        setNewVendor({ vendorName: "", gstNumber: "", contactNumber: "", emailId: "" });
         setAddVendorError("");
         setOpenVendorModal(false);
         // Reset page to 1 to see the new vendor at the top
@@ -993,6 +1031,9 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
       id: vendor.id,
       vendorCode: vendor.vendorCode || "",
       vendorName: vendor.vendorName || "",
+      gstNumber: vendor.gstNumber || "",
+      contactNumber: vendor.contactNumber || "",
+      emailId: vendor.emailId || "",
     });
     setOpenEditVendorModal(true);
   };
@@ -1000,6 +1041,18 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
   const handleSaveEditVendor = async () => {
     if (!editingVendor.vendorName.trim()) {
       toast.error("Vendor Name is required");
+      return;
+    }
+    if (!GST_PATTERN.test(editingVendor.gstNumber.trim().toUpperCase())) {
+      toast.error("A valid 15-character GST number is required");
+      return;
+    }
+    if (!CONTACT_PATTERN.test(editingVendor.contactNumber.trim())) {
+      toast.error("A valid 10-digit contact number is required");
+      return;
+    }
+    if (editingVendor.emailId.trim() && !EMAIL_PATTERN.test(editingVendor.emailId.trim())) {
+      toast.error("Invalid email address");
       return;
     }
 
@@ -1015,20 +1068,6 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
       return;
     }
 
-    // Duplicate Check: Vendor Code (excluding this vendor's own current row)
-    if (editingVendor.vendorCode.trim()) {
-      const isCodeDuplicate = existingVendors.some(
-        (vendor) =>
-          vendor.id !== editingVendor.id &&
-          vendor.vendorCode &&
-          vendor.vendorCode.trim().toLowerCase() === editingVendor.vendorCode.trim().toLowerCase()
-      );
-      if (isCodeDuplicate) {
-        toast.warning(`Vendor code "${editingVendor.vendorCode}" is already assigned to another vendor.`);
-        return;
-      }
-    }
-
     setIsSavingVendor(true);
     try {
       const res = await fetch("/api/dropdowns", {
@@ -1037,8 +1076,11 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
         body: JSON.stringify({
           action: "updateVendor",
           id: editingVendor.id,
-          vendorCode: editingVendor.vendorCode,
           vendorName: editingVendor.vendorName,
+          gstNumber: editingVendor.gstNumber,
+          contactNumber: editingVendor.contactNumber,
+          emailId: editingVendor.emailId,
+          updatedBy: fullName,
         }),
       });
       const json = await res.json();
@@ -1261,10 +1303,12 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
   const sectionLoading = !loadedSections.has(activeTab);
 
   return (
-    <div className="p-4 sm:p-6 space-y-4 sm:space-y-6 max-w-7xl mx-auto h-[calc(100vh-2rem)] flex flex-col overflow-hidden">
+    <div className="h-full flex flex-col p-2 sm:p-4 gap-2 bg-background overflow-hidden">
       {/* Header — plain text, no card chrome (matches SSS/LTO/OTP's own sub-master pages).
           Dropdown Fields' own search + Add Value controls sit inline in this same row
-          instead of a separate row inside the tab, since it has no other toolbar. */}
+          instead of a separate row inside the tab, since it has no other toolbar. Hidden on
+          Vendors Master (viewport-fit, no-header layout, same as the stage pages). */}
+      {activeTab !== "vendors" && (
       <div className="shrink-0 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-xl font-bold text-[#0d2740] tracking-tight">{activeMeta.title}</h1>
@@ -1334,8 +1378,9 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
           </div>
         )}
       </div>
+      )}
 
-      <Tabs value={activeTab} className="flex-1 flex flex-col overflow-hidden">
+      <Tabs value={activeTab} className="flex-1 flex flex-col overflow-hidden min-h-0">
           {/* TAB 1: DROPDOWN VALUES TABLE */}
           <TabsContent value="dropdowns" className="mt-4 outline-none flex-1 flex flex-col overflow-hidden min-h-0">
             {sectionLoading ? (
@@ -1530,73 +1575,79 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
           </TabsContent>
 
           {/* TAB 3: VENDOR MASTER TABLE */}
-          <TabsContent value="vendors" className="mt-4 outline-none flex-grow flex flex-col overflow-hidden">
-            <Card className="border border-[#e1edf9] shadow-xs flex-grow flex flex-col overflow-hidden min-h-0 bg-white">
-              <div className="p-4 bg-[#eaf0f5]/70 border-b border-[#e1edf9] flex flex-wrap items-center justify-between gap-3 shrink-0">
-                <div className="flex flex-col sm:flex-row sm:items-center gap-3 w-full sm:w-auto">
-                  <Badge variant="secondary" className="bg-[#f0f6fc]/50 border-[#e1edf9] text-[#1b5e98] font-bold px-3 py-1 text-xs w-fit">
-                    Vendors ({filteredVendors.length})
-                  </Badge>
-                  <div className="relative w-full sm:w-64 lg:w-80">
-                    <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#4b5a6e]" />
-                    <Input
-                      placeholder="Search vendor code or name..."
-                      value={vendorsSearch}
-                      onChange={(e) => setVendorsSearch(e.target.value)}
-                      className="pl-9 h-9 text-xs border-[#e1edf9] bg-white rounded-lg focus-visible:ring-[#0c1320] placeholder-[#4b5a6e] font-semibold text-[#172030]"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="outline"
-                    onClick={() => openMismatchTool("vendors")}
-                    className="border-amber-300 text-amber-800 hover:bg-amber-50 bg-amber-50/50 font-bold text-xs shadow-sm gap-2 h-9 rounded-lg cursor-pointer"
-                  >
-                    <Search className="w-3.5 h-3.5" />
-                    Fix Mismatched Vendors
-                  </Button>
-                  <Button
-                    onClick={() => {
-                      setNewVendor({ vendorCode: "", vendorName: "" });
-                      setAddVendorError("");
-                      setOpenVendorModal(true);
-                    }}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-sm gap-2 h-9 rounded-lg cursor-pointer border-none"
-                  >
-                    <Plus className="w-4 h-4" />
-                    Add Vendor
-                  </Button>
+          <TabsContent value="vendors" className="mt-0 outline-none flex-1 flex flex-col gap-2 overflow-hidden min-h-0">
+            {/* Toolbar — plain row directly on the page background, no card chrome, matching
+                every other refactored stage page's toolbar (e.g. Follow-Up Vendor). */}
+            <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full sm:w-auto">
+                <Badge variant="secondary" className="bg-accent text-accent-foreground font-bold px-3 py-1 text-xs w-fit rounded-full">
+                  Vendors ({filteredVendors.length})
+                </Badge>
+                <div className="relative w-full sm:flex-1 sm:min-w-[200px] sm:max-w-sm">
+                  <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                  <Input
+                    placeholder="Search vendor code or name..."
+                    value={vendorsSearch}
+                    onChange={(e) => setVendorsSearch(e.target.value)}
+                    className="h-9 pl-9 bg-card border-input focus:ring-ring focus:border-ring text-xs font-semibold"
+                  />
                 </div>
               </div>
 
-              {/* Table Body Container */}
-              <div className="flex-grow overflow-y-auto min-h-0">
-                <Table className="border-collapse">
-                  <TableHeader>
-                    <TableRow className="bg-[#eaf0f5] hover:bg-[#eaf0f5] text-xs font-bold uppercase tracking-wider text-[#3a4859] border-b border-[#c3cedb]">
-                      <TableHead className="w-[130px] text-center font-bold text-[#172030]">Actions</TableHead>
-                      <TableHead className="font-bold text-[#172030]">Vendor Code</TableHead>
-                      <TableHead className="font-bold text-[#172030]">Vendor Name</TableHead>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="outline"
+                  onClick={() => openMismatchTool("vendors")}
+                  className="border-amber-300 text-amber-800 hover:bg-amber-50 bg-amber-50/50 font-bold text-xs shadow-sm gap-2 h-9 rounded-lg cursor-pointer"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  Fix Mismatched Vendors
+                </Button>
+                <Button
+                  onClick={() => {
+                    setNewVendor({ vendorName: "", gstNumber: "", contactNumber: "", emailId: "" });
+                    setAddVendorError("");
+                    setOpenVendorModal(true);
+                  }}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-sm gap-2 h-9 rounded-lg cursor-pointer border-none"
+                >
+                  <Plus className="w-4 h-4" />
+                  Add Vendor
+                </Button>
+              </div>
+            </div>
+
+            {/* Table card — same chrome as PaginatedTable (components/paginated-table.tsx)
+                so every stage/master list shares one visual language. */}
+            <div className="border border-border rounded-lg bg-card overflow-hidden flex-1 flex flex-col min-h-0">
+              <div className="flex-1 min-h-0 overflow-auto relative">
+                <Table className="border-collapse min-w-max">
+                  <TableHeader className="sticky top-0 z-30 bg-accent shadow-xs">
+                    <TableRow className="hover:bg-transparent border-none">
+                      <TableHead className="w-[130px] text-center font-bold text-accent-foreground">Actions</TableHead>
+                      <TableHead className="font-bold text-accent-foreground">Vendor Code</TableHead>
+                      <TableHead className="font-bold text-accent-foreground">Vendor Name</TableHead>
+                      <TableHead className="font-bold text-accent-foreground">GST Number</TableHead>
+                      <TableHead className="font-bold text-accent-foreground">Contact Number</TableHead>
+                      <TableHead className="font-bold text-accent-foreground">Email</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {sectionLoading ? (
                       <TableRow>
-                        <TableCell colSpan={3} className="text-center py-12 text-[#4b5a6e] text-xs font-bold">
+                        <TableCell colSpan={6} className="text-center py-12 text-muted-foreground text-xs font-bold">
                           Loading vendors...
                         </TableCell>
                       </TableRow>
                     ) : paginatedVendors.length === 0 ? (
                       <TableRow>
-                        <TableCell colSpan={3} className="text-center py-12 text-[#4b5a6e] text-sm font-bold">
+                        <TableCell colSpan={6} className="text-center py-12 text-muted-foreground text-sm font-bold">
                           No vendors catalogued.
                         </TableCell>
                       </TableRow>
                     ) : (
                       paginatedVendors.map((vendor) => (
-                        <TableRow key={vendor.id} className="hover:bg-[#f4f7fa] border-b border-[#dbe3ec] transition-colors">
+                        <TableRow key={vendor.id} className="odd:bg-card even:bg-muted/30 hover:bg-accent/30 border-b border-border transition-colors">
                           <TableCell className="text-center">
                             <div className="flex items-center justify-center gap-1">
                               <Button
@@ -1617,10 +1668,13 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
                               </Button>
                             </div>
                           </TableCell>
-                          <TableCell className="font-mono text-xs font-bold text-[#263241]">
+                          <TableCell className="font-mono text-xs font-bold text-foreground">
                             {vendor.vendorCode || "N/A"}
                           </TableCell>
-                          <TableCell className="font-bold text-[#172030]">{vendor.vendorName}</TableCell>
+                          <TableCell className="font-bold text-foreground">{vendor.vendorName}</TableCell>
+                          <TableCell className="font-mono text-xs text-muted-foreground">{vendor.gstNumber || "—"}</TableCell>
+                          <TableCell className="text-xs text-muted-foreground">{vendor.contactNumber || "—"}</TableCell>
+                          <TableCell className="text-xs text-muted-foreground">{vendor.emailId || "—"}</TableCell>
                         </TableRow>
                       ))
                     )}
@@ -1628,39 +1682,53 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
                 </Table>
               </div>
 
-              {/* Frontend Pagination Controls for Vendors */}
-              {filteredVendors.length > 0 && (
-                <div className="p-4 bg-[#eaf0f5]/70 border-t border-[#c3cedb] flex items-center justify-between shrink-0">
-                  <span className="text-xs text-[#3a4859] font-bold">
-                    Showing {Math.min(filteredVendors.length, (vendorsPage - 1) * pageSize + 1)}-
-                    {Math.min(filteredVendors.length, vendorsPage * pageSize)} of {filteredVendors.length} vendors
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setVendorsPage((prev) => Math.max(1, prev - 1))}
-                      disabled={vendorsPage === 1}
-                      className="text-xs h-8 cursor-pointer rounded-lg bg-white border-[#c3cedb] font-bold text-[#172030]"
-                    >
-                      Previous
-                    </Button>
-                    <span className="text-xs font-extrabold text-[#0c1320] px-2">
-                      Page {vendorsPage} of {totalVendorsPages}
-                    </span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setVendorsPage((prev) => Math.min(totalVendorsPages, prev + 1))}
-                      disabled={vendorsPage === totalVendorsPages}
-                      className="text-xs h-8 cursor-pointer rounded-lg bg-white border-[#c3cedb] font-bold text-[#172030]"
-                    >
-                      Next
-                    </Button>
-                  </div>
+              {/* Pagination footer — same layout/classes as PaginatedTable's footer. */}
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-t border-border bg-muted/40 text-sm text-muted-foreground">
+                <div className="flex items-center gap-2">
+                  <span>Rows per page:</span>
+                  <select
+                    value={pageSize}
+                    onChange={(e) => {
+                      setPageSize(Number(e.target.value));
+                      setVendorsPage(1);
+                    }}
+                    className="h-8 rounded-md border border-input bg-card px-2 text-sm font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+                  >
+                    {[25, 50, 100].map((size) => (
+                      <option key={size} value={size}>{size}</option>
+                    ))}
+                  </select>
                 </div>
-              )}
-            </Card>
+
+                <span>
+                  {filteredVendors.length === 0
+                    ? "No vendors"
+                    : `Showing ${Math.min(filteredVendors.length, (vendorsPage - 1) * pageSize + 1)}-${Math.min(filteredVendors.length, vendorsPage * pageSize)} of ${filteredVendors.length} vendors`}
+                </span>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setVendorsPage((prev) => Math.max(1, prev - 1))}
+                    disabled={vendorsPage <= 1}
+                    className="h-8 w-8 flex items-center justify-center rounded-md border border-input bg-card disabled:opacity-40 disabled:cursor-not-allowed hover:bg-accent cursor-pointer"
+                    aria-label="Previous page"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                  <span className="font-medium text-foreground">Page {vendorsPage} of {totalVendorsPages}</span>
+                  <button
+                    type="button"
+                    onClick={() => setVendorsPage((prev) => Math.min(totalVendorsPages, prev + 1))}
+                    disabled={vendorsPage >= totalVendorsPages}
+                    className="h-8 w-8 flex items-center justify-center rounded-md border border-input bg-card disabled:opacity-40 disabled:cursor-not-allowed hover:bg-accent cursor-pointer"
+                    aria-label="Next page"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
           </TabsContent>
 
           {/* TAB 4: STAGE-WISE RESPONSIBLE PERSONS TABLE */}
@@ -1941,7 +2009,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
 
       {/* Responsible Persons Modal */}
       <Dialog open={openRespModal} onOpenChange={setOpenRespModal}>
-        <DialogContent className="max-w-lg bg-white border-0 rounded-2xl p-0 shadow-2xl overflow-hidden">
+        <DialogContent className="sm:max-w-lg bg-white border-0 rounded-2xl p-0 shadow-2xl overflow-hidden">
           <DialogHeader className="p-6 pb-5 bg-gradient-to-br from-[#2274b8] via-[#2274b8] to-violet-700 space-y-0">
             <div className="flex items-center gap-3">
               <div className="p-2.5 bg-white/15 rounded-xl backdrop-blur-sm ring-1 ring-white/20">
@@ -2079,7 +2147,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
 
       {/* Item Modal */}
       <Dialog open={openItemModal} onOpenChange={setOpenItemModal}>
-        <DialogContent className="max-w-md bg-white border border-[#c3cedb] rounded-xl p-6 shadow-xl">
+        <DialogContent className="sm:max-w-md bg-white border border-[#c3cedb] rounded-xl p-6 shadow-xl">
           <DialogHeader className="border-b border-[#dbe3ec] pb-2">
             <DialogTitle className="text-lg font-bold text-[#0c1320] tracking-tight">Add New Item</DialogTitle>
           </DialogHeader>
@@ -2236,7 +2304,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
 
       {/* Edit Item Modal */}
       <Dialog open={openEditItemModal} onOpenChange={setOpenEditItemModal}>
-        <DialogContent className="max-w-md bg-white border border-[#c3cedb] rounded-xl p-6 shadow-xl">
+        <DialogContent className="sm:max-w-md bg-white border border-[#c3cedb] rounded-xl p-6 shadow-xl">
           <DialogHeader className="border-b border-[#dbe3ec] pb-2">
             <DialogTitle className="text-lg font-bold text-[#0c1320] tracking-tight">Edit Item</DialogTitle>
           </DialogHeader>
@@ -2386,44 +2454,81 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
 
       {/* Edit Vendor Modal */}
       <Dialog open={openEditVendorModal} onOpenChange={setOpenEditVendorModal}>
-        <DialogContent className="max-w-md bg-white border border-[#c3cedb] rounded-xl p-6 shadow-xl">
-          <DialogHeader className="border-b border-[#dbe3ec] pb-2">
-            <DialogTitle className="text-lg font-bold text-[#0c1320] tracking-tight">Edit Vendor</DialogTitle>
+        <DialogContent className="sm:max-w-sm bg-card border border-border rounded-xl p-5 shadow-xl">
+          <DialogHeader className="border-b border-border pb-2">
+            <DialogTitle className="text-base font-bold text-foreground tracking-tight">Edit Vendor</DialogTitle>
           </DialogHeader>
-          <div className="space-y-4 my-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="editVendorCode" className="text-xs font-bold text-[#172030]">Vendor Code (Optional)</Label>
+          <div className="space-y-3 my-2">
+            <div className="space-y-1">
+              <Label htmlFor="editVendorCode" className="text-xs font-bold text-foreground">Vendor Code</Label>
               <Input
                 id="editVendorCode"
-                placeholder="e.g. VND-901"
                 value={editingVendor.vendorCode}
-                onChange={(e) => setEditingVendor((prev) => ({ ...prev, vendorCode: e.target.value }))}
-                className="h-9 text-xs border-[#c3cedb] focus-visible:ring-[#172030] font-semibold"
+                disabled
+                className="h-8 text-xs font-semibold bg-muted text-muted-foreground cursor-not-allowed"
               />
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="editVendorName" className="text-xs font-bold text-[#172030]">Vendor Name</Label>
+            <div className="space-y-1">
+              <Label htmlFor="editVendorName" className="text-xs font-bold text-foreground">Vendor Name</Label>
               <Input
                 id="editVendorName"
                 placeholder="e.g. Acme Corp Industries"
                 value={editingVendor.vendorName}
                 onChange={(e) => setEditingVendor((prev) => ({ ...prev, vendorName: e.target.value }))}
-                className="h-9 text-xs border-[#c3cedb] focus-visible:ring-[#0c1320] font-semibold"
+                className="h-8 text-xs bg-card border-input focus-visible:ring-ring font-semibold"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="editVendorGst" className="text-xs font-bold text-foreground">
+                GST Number <span className="text-red-500">*</span>
+              </Label>
+              <Input
+                id="editVendorGst"
+                placeholder="e.g. 27AAAAA0000A1Z5"
+                value={editingVendor.gstNumber}
+                onChange={(e) => setEditingVendor((prev) => ({ ...prev, gstNumber: e.target.value.toUpperCase().slice(0, 15) }))}
+                className="h-8 text-xs bg-card border-input focus-visible:ring-ring font-semibold uppercase"
+                maxLength={15}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="editVendorContact" className="text-xs font-bold text-foreground">
+                Contact Number <span className="text-red-500">*</span>
+              </Label>
+              <Input
+                id="editVendorContact"
+                placeholder="e.g. 9876543210"
+                inputMode="numeric"
+                value={editingVendor.contactNumber}
+                onChange={(e) => setEditingVendor((prev) => ({ ...prev, contactNumber: e.target.value.replace(/\D/g, "").slice(0, 10) }))}
+                className="h-8 text-xs bg-card border-input focus-visible:ring-ring font-semibold"
+                maxLength={10}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="editVendorEmail" className="text-xs font-bold text-foreground">Email (Optional)</Label>
+              <Input
+                id="editVendorEmail"
+                type="email"
+                placeholder="e.g. vendor@example.com"
+                value={editingVendor.emailId}
+                onChange={(e) => setEditingVendor((prev) => ({ ...prev, emailId: e.target.value.trim() }))}
+                className="h-8 text-xs bg-card border-input focus-visible:ring-ring font-semibold"
               />
             </div>
           </div>
-          <DialogFooter className="gap-2 sm:gap-0 border-t border-[#dbe3ec] pt-3">
+          <DialogFooter className="gap-2 sm:gap-0 border-t border-border pt-3">
             <Button
               variant="outline"
               onClick={() => setOpenEditVendorModal(false)}
-              className="text-xs h-9 rounded-lg cursor-pointer border-[#c3cedb] font-bold"
+              className="text-xs h-8 cursor-pointer border-input font-bold"
             >
               Cancel
             </Button>
             <Button
               onClick={handleSaveEditVendor}
               disabled={isSavingVendor}
-              className="bg-[#172030] hover:bg-[#263241] text-white text-xs h-9 rounded-lg cursor-pointer font-bold gap-2"
+              className="text-xs h-8 cursor-pointer font-bold gap-2"
             >
               {isSavingVendor && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               Save Changes
@@ -2434,51 +2539,87 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
 
       {/* Vendor Modal */}
       <Dialog open={openVendorModal} onOpenChange={setOpenVendorModal}>
-        <DialogContent className="max-w-md bg-white border border-[#c3cedb] rounded-xl p-6 shadow-xl">
-          <DialogHeader className="border-b border-[#dbe3ec] pb-2">
-            <DialogTitle className="text-lg font-bold text-[#0c1320] tracking-tight">Add New Vendor</DialogTitle>
+        <DialogContent className="sm:max-w-sm bg-card border border-border rounded-xl p-5 shadow-xl">
+          <DialogHeader className="border-b border-border pb-2">
+            <DialogTitle className="text-base font-bold text-foreground tracking-tight">Add New Vendor</DialogTitle>
           </DialogHeader>
-          <div className="space-y-4 my-4">
+          <div className="space-y-3 my-2">
             {addVendorError && (
               <div className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
                 {addVendorError}
               </div>
             )}
-            <div className="space-y-1.5">
-              <Label htmlFor="vendorCode" className="text-xs font-bold text-[#172030]">
-                Vendor Code <span className="text-red-500">*</span>
-              </Label>
+            <div className="space-y-1">
+              <Label htmlFor="vendorCode" className="text-xs font-bold text-foreground">Vendor Code (auto-generated)</Label>
               <Input
                 id="vendorCode"
-                placeholder="e.g. VND-901"
-                value={newVendor.vendorCode}
-                onChange={(e) => setNewVendor((prev) => ({ ...prev, vendorCode: e.target.value }))}
-                className="h-9 text-xs border-[#c3cedb] focus-visible:ring-[#172030] font-semibold"
-                required
+                value={isPreviewingVendorCode ? "Calculating..." : previewedVendorCode || "—"}
+                disabled
+                className="h-8 text-xs font-semibold bg-muted text-muted-foreground cursor-not-allowed"
               />
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="vendorName" className="text-xs font-bold text-[#172030]">Vendor Name</Label>
+            <div className="space-y-1">
+              <Label htmlFor="vendorName" className="text-xs font-bold text-foreground">
+                Vendor Name <span className="text-red-500">*</span>
+              </Label>
               <Input
                 id="vendorName"
                 placeholder="e.g. Acme Corp Industries"
                 value={newVendor.vendorName}
                 onChange={(e) => setNewVendor((prev) => ({ ...prev, vendorName: e.target.value }))}
-                className="h-9 text-xs border-[#c3cedb] focus-visible:ring-[#0c1320] font-semibold"
+                className="h-8 text-xs bg-card border-input focus-visible:ring-ring font-semibold"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="vendorGst" className="text-xs font-bold text-foreground">
+                GST Number <span className="text-red-500">*</span>
+              </Label>
+              <Input
+                id="vendorGst"
+                placeholder="e.g. 27AAAAA0000A1Z5"
+                value={newVendor.gstNumber}
+                onChange={(e) => setNewVendor((prev) => ({ ...prev, gstNumber: e.target.value.toUpperCase().slice(0, 15) }))}
+                className="h-8 text-xs bg-card border-input focus-visible:ring-ring font-semibold uppercase"
+                maxLength={15}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="vendorContact" className="text-xs font-bold text-foreground">
+                Contact Number <span className="text-red-500">*</span>
+              </Label>
+              <Input
+                id="vendorContact"
+                placeholder="e.g. 9876543210"
+                inputMode="numeric"
+                value={newVendor.contactNumber}
+                onChange={(e) => setNewVendor((prev) => ({ ...prev, contactNumber: e.target.value.replace(/\D/g, "").slice(0, 10) }))}
+                className="h-8 text-xs bg-card border-input focus-visible:ring-ring font-semibold"
+                maxLength={10}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="vendorEmail" className="text-xs font-bold text-foreground">Email (Optional)</Label>
+              <Input
+                id="vendorEmail"
+                type="email"
+                placeholder="e.g. vendor@example.com"
+                value={newVendor.emailId}
+                onChange={(e) => setNewVendor((prev) => ({ ...prev, emailId: e.target.value.trim() }))}
+                className="h-8 text-xs bg-card border-input focus-visible:ring-ring font-semibold"
               />
             </div>
           </div>
-          <DialogFooter className="gap-2 sm:gap-0 border-t border-[#dbe3ec] pt-3">
+          <DialogFooter className="gap-2 sm:gap-0 border-t border-border pt-3">
             <Button
               variant="outline"
               onClick={() => setOpenVendorModal(false)}
-              className="text-xs h-9 rounded-lg cursor-pointer border-[#c3cedb] font-bold"
+              className="text-xs h-8 cursor-pointer border-input font-bold"
             >
               Cancel
             </Button>
             <Button
               onClick={handleAddVendor}
-              className="bg-[#172030] hover:bg-[#263241] text-white text-xs h-9 rounded-lg cursor-pointer font-bold"
+              className="text-xs h-8 cursor-pointer font-bold"
             >
               Add Vendor
             </Button>
@@ -2490,7 +2631,7 @@ export default function DropdownsMaster({ substage }: { substage?: string }) {
           match anything in Master) onto an actual Master entry, in one shot across every
           affected record. */}
       <Dialog open={openMismatchModal !== null} onOpenChange={(v) => !v && setOpenMismatchModal(null)}>
-        <DialogContent className="max-w-2xl bg-white border border-[#c3cedb] rounded-xl p-6 shadow-xl max-h-[85vh] flex flex-col">
+        <DialogContent className="sm:max-w-2xl bg-white border border-[#c3cedb] rounded-xl p-6 shadow-xl max-h-[85vh] flex flex-col">
           <DialogHeader className="border-b border-[#dbe3ec] pb-2 shrink-0">
             <DialogTitle className="text-lg font-bold text-[#0c1320] tracking-tight">
               {openMismatchModal === "vendors" ? "Fix Mismatched Vendor Names" : "Fix Mismatched Item Names"}

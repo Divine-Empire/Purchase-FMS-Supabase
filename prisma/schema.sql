@@ -420,10 +420,17 @@ CREATE TABLE public.pfms_item_master (
   CONSTRAINT pfms_item_master_pkey PRIMARY KEY (id)
 );
 CREATE TABLE public.pfms_vendor-master (
-  id text NOT NULL,
-  Vendor Code text,
-  Vendor List text,
-  CONSTRAINT pfms_vendor-master_pkey PRIMARY KEY (id)
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  vendor_code text NOT NULL,
+  vendor_name text NOT NULL,
+  gst_number text,
+  contact_number text,
+  email_id text,
+  created_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_by text,
+  CONSTRAINT pfms_vendor-master_pkey PRIMARY KEY (id),
+  CONSTRAINT pfms_vendor_master_code_unique UNIQUE (vendor_code)
 );
 -- Normalized category/value pairs (replaces the old sparse one-column-per-category
 -- table). Categories: Created By, Wharehouse, UOM, Payment Terms (Stage3),

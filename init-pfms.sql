@@ -501,12 +501,22 @@ CREATE TABLE IF NOT EXISTS "pfms_item_master" (
 
 -- 27. VENDOR MASTER
 CREATE TABLE IF NOT EXISTS "pfms_vendor-master" (
-    "id" TEXT NOT NULL,
-    "Vendor Code" TEXT,
-    "Vendor List" TEXT,
+    "id" UUID NOT NULL DEFAULT gen_random_uuid(),
+    "vendor_code" TEXT NOT NULL,
+    "vendor_name" TEXT NOT NULL,
+    "gst_number" TEXT,
+    "contact_number" TEXT,
+    "email_id" TEXT,
+    "created_at" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_by" TEXT,
 
-    CONSTRAINT "pfms_vendor-master_pkey" PRIMARY KEY ("id")
+    CONSTRAINT "pfms_vendor-master_pkey" PRIMARY KEY ("id"),
+    CONSTRAINT "pfms_vendor_master_code_unique" UNIQUE ("vendor_code")
 );
+-- vendor_code is DB-generated: V<current_max+1>, via pfms_vendor_code_seq + a BEFORE INSERT
+-- trigger (see sql-queries/2026-12-22_vendor-master-refactor.sql), not set here.
+CREATE UNIQUE INDEX IF NOT EXISTS pfms_vendor_master_name_unique_ci ON "pfms_vendor-master" (lower(vendor_name));
 
 -- 28. DROPDOWN OPTIONS
 -- Normalized category/value pairs. Categories in use: Created By, Wharehouse,

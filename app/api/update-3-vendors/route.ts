@@ -13,10 +13,10 @@ async function findUnregisteredVendors(names: (string | null | undefined)[]): Pr
 
   const { data, error } = await supabase
     .from("pfms_vendor-master")
-    .select('"Vendor List"');
+    .select("vendor_name");
   if (error) throw error;
 
-  const registered = new Set((data || []).map((r: any) => (r["Vendor List"] || "").trim().toLowerCase()));
+  const registered = new Set((data || []).map((r: any) => (r.vendor_name || "").trim().toLowerCase()));
   return wanted.filter((n) => !registered.has(n.toLowerCase()));
 }
 

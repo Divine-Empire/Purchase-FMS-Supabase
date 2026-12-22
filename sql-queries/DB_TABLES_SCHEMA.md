@@ -572,9 +572,17 @@
 
 | Column | Type | Nullable | Default |
 |---|---|---|---|
-| id | text | NO |  |
-| Vendor Code | text | YES |  |
-| Vendor List | text | YES |  |
+| id | uuid | NO | gen_random_uuid() |
+| vendor_code | text | NO | (trigger: V<current_max+1> via pfms_vendor_code_seq) |
+| vendor_name | text | NO |  |
+| gst_number | text | YES |  |
+| contact_number | text | YES |  |
+| email_id | text | YES |  |
+| created_at | timestamp without time zone | NO | CURRENT_TIMESTAMP |
+| updated_at | timestamp without time zone | NO | CURRENT_TIMESTAMP (auto-touched on UPDATE) |
+| updated_by | text | YES |  |
+
+Unique constraints: `vendor_code` (plain), `lower(vendor_name)` (case-insensitive). gst_number/contact_number are mandatory at the API layer (app/api/dropdowns/route.ts) but nullable at the DB level — the 465 pre-existing vendors have no such data.
 
 ### pfms_vendor-payment-details
 

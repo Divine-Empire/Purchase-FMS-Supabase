@@ -693,8 +693,14 @@ model ItemMaster {
 model VendorMaster {
   id String @id @default(uuid())
 
-  vendorCode String? @map("Vendor Code")
-  vendorList String? @map("Vendor List")
+  vendorCode     String   @map("vendor_code")
+  vendorName     String   @map("vendor_name")
+  gstNumber      String?  @map("gst_number")
+  contactNumber  String?  @map("contact_number")
+  emailId        String?  @map("email_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @default(now()) @map("updated_at")
+  updatedBy      String?  @map("updated_by")
 
   @@map("pfms_vendor-master")
 }

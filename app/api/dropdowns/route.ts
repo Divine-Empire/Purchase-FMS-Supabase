@@ -103,17 +103,18 @@ async function findItemDuplicate(
 
 /**
  * Server-side duplicate guard for pfms_vendor-master, used by addVendor/updateVendor.
- * Same shape as findItemDuplicate above.
+ * vendor_code is DB-generated (trigger, never user-supplied) so only vendor_name needs a
+ * friendly pre-check here; the DB's own unique constraints (vendor_code, lower(vendor_name))
+ * are still the final guarantee against a race.
  */
 async function findVendorDuplicate(
   vendorName: string,
-  vendorCode: string | undefined,
   excludeId?: string
 ): Promise<string | null> {
   let nameQuery = supabase
     .from("pfms_vendor-master")
     .select("id")
-    .ilike("Vendor List", vendorName)
+    .ilike("vendor_name", vendorName)
     .limit(1);
   if (excludeId) nameQuery = nameQuery.neq("id", excludeId);
   const { data: nameMatch, error: nameError } = await nameQuery;
@@ -122,22 +123,12 @@ async function findVendorDuplicate(
     return `Vendor "${vendorName}" already exists.`;
   }
 
-  if (vendorCode) {
-    let codeQuery = supabase
-      .from("pfms_vendor-master")
-      .select("id")
-      .ilike("Vendor Code", vendorCode)
-      .limit(1);
-    if (excludeId) codeQuery = codeQuery.neq("id", excludeId);
-    const { data: codeMatch, error: codeError } = await codeQuery;
-    if (codeError) throw codeError;
-    if (codeMatch && codeMatch.length > 0) {
-      return `Vendor code "${vendorCode}" is already assigned to another vendor.`;
-    }
-  }
-
   return null;
 }
+
+const GST_PATTERN = /^\d{2}[A-Z]{5}\d{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+const CONTACT_PATTERN = /^\d{10}$/;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // Live "which Item/Vendor names on real records don't match anything in Master" report,
 // used by the Master page's rename/remap tool. Computed on demand (not cached) so it always
@@ -151,13 +142,13 @@ async function buildMismatchReport() {
   // open (four sequential paginated round-trips instead of one wave of concurrent ones).
   const [items, vendors, indents, negotiations] = await Promise.all([
     fetchAllRows("lto_items", "item_name", ltoSupabase),
-    fetchAllRows("pfms_vendor-master", '"Vendor List"'),
+    fetchAllRows("pfms_vendor-master", "vendor_name"),
     fetchAllRows("pfms_indent_generation", "indentNo, itemName"),
     fetchAllRows("pfms_negotiation", "indentNo, selectedVendorName"),
   ]);
 
   const itemNameSet = new Set((items as any[]).map((r) => (r.item_name || "").trim()).filter(Boolean));
-  const vendorNameSet = new Set((vendors as any[]).map((r) => (r["Vendor List"] || "").trim()).filter(Boolean));
+  const vendorNameSet = new Set((vendors as any[]).map((r) => (r.vendor_name || "").trim()).filter(Boolean));
 
   const vendorNameByIndent = new Map<string, string>();
   for (const n of negotiations as any[]) {
@@ -226,6 +217,14 @@ export async function GET(request: Request) {
     if (previewCategory) {
       const itemCode = await generateItemCode(previewCategory);
       return NextResponse.json({ success: true, itemCode });
+    }
+
+    // Preview-only: the vendor_code the DB trigger WOULD assign right now (reads the
+    // sequence's own last_value, doesn't consume it) — same purpose as previewItemCode above.
+    if (searchParams.get("previewVendorCode") !== null) {
+      const { data: vendorCode, error } = await supabase.rpc("pfms_preview_next_vendor_code");
+      if (error) throw error;
+      return NextResponse.json({ success: true, vendorCode });
     }
 
     // Lightweight per-sub-stage payloads for the Master page's lazy fetching (see
@@ -297,11 +296,11 @@ export async function GET(request: Request) {
     // ~1.96 MB no-section payload (and its 5k+ lto_items catalog).
     if (section === "update-3-vendors-options") {
       const [vendorRows, paymentTermsOptions] = await Promise.all([
-        fetchAllRows("pfms_vendor-master", '"Vendor List"'),
+        fetchAllRows("pfms_vendor-master", "vendor_name"),
         fetchDropdownCategoryOptions("Payment Terms (Stage3)"),
       ]);
       const vendorListOptions = Array.from(
-        new Set((vendorRows || []).map((r: any) => r["Vendor List"]?.trim()).filter(Boolean))
+        new Set((vendorRows || []).map((r: any) => r.vendor_name?.trim()).filter(Boolean))
       );
       return NextResponse.json({
         success: true,
@@ -483,11 +482,20 @@ export async function GET(request: Request) {
     }
 
     if (section === "vendors") {
-      const vendorRows = await fetchAllRows("pfms_vendor-master", 'id, "Vendor Code", "Vendor List"');
+      const vendorRows = await fetchAllRows(
+        "pfms_vendor-master",
+        "id, vendor_code, vendor_name, gst_number, contact_number, email_id, created_at, updated_at, updated_by"
+      );
       const vendors = (vendorRows || []).map((r: any) => ({
         id: r.id,
-        vendorCode: r["Vendor Code"]?.trim() || "",
-        vendorName: r["Vendor List"]?.trim() || "",
+        vendorCode: r.vendor_code?.trim() || "",
+        vendorName: r.vendor_name?.trim() || "",
+        gstNumber: r.gst_number?.trim() || "",
+        contactNumber: r.contact_number?.trim() || "",
+        emailId: r.email_id?.trim() || "",
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        updatedBy: r.updated_by || "",
       }));
       return NextResponse.json({ success: true, data: { vendors } });
     }
@@ -541,7 +549,7 @@ export async function GET(request: Request) {
     // 3. Fetch all vendors using the batching loop
     const vendorRows = await fetchAllRows(
       "pfms_vendor-master",
-      'id, "Vendor Code", "Vendor List"'
+      "id, vendor_code, vendor_name, gst_number, contact_number, email_id, created_at, updated_at, updated_by"
     );
 
     // Fetch all stage TAT / responsible-person rows
@@ -589,7 +597,7 @@ export async function GET(request: Request) {
     const vendorListOptions = Array.from(
       new Set(
         vendorRows
-          .map((r: any) => r["Vendor List"]?.trim())
+          .map((r: any) => r.vendor_name?.trim())
           .filter(Boolean)
       )
     );
@@ -621,8 +629,14 @@ export async function GET(request: Request) {
 
     const vendors = (vendorRows || []).map((r: any) => ({
       id: r.id,
-      vendorCode: r["Vendor Code"]?.trim() || "",
-      vendorName: r["Vendor List"]?.trim() || "",
+      vendorCode: r.vendor_code?.trim() || "",
+      vendorName: r.vendor_name?.trim() || "",
+      gstNumber: r.gst_number?.trim() || "",
+      contactNumber: r.contact_number?.trim() || "",
+      emailId: r.email_id?.trim() || "",
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      updatedBy: r.updated_by || "",
     }));
 
     const responsiblePersons = (responsibleRows || []).map((r: any) => ({
@@ -918,38 +932,67 @@ export async function POST(request: Request) {
     }
 
     if (action === "addVendor") {
-      const { vendorCode, vendorName } = body;
+      const { vendorName, gstNumber, contactNumber, emailId, updatedBy } = body;
       if (!vendorName) {
         return NextResponse.json({ success: false, error: "Missing vendorName" }, { status: 400 });
       }
+      if (!gstNumber || !GST_PATTERN.test(gstNumber.trim().toUpperCase())) {
+        return NextResponse.json({ success: false, error: "A valid 15-character GST number is required" }, { status: 400 });
+      }
+      if (!contactNumber || !CONTACT_PATTERN.test(contactNumber.trim())) {
+        return NextResponse.json({ success: false, error: "A valid 10-digit contact number is required" }, { status: 400 });
+      }
+      if (emailId && !EMAIL_PATTERN.test(emailId.trim())) {
+        return NextResponse.json({ success: false, error: "Invalid email address" }, { status: 400 });
+      }
 
-      const dupError = await findVendorDuplicate(vendorName.trim(), vendorCode?.trim());
+      const dupError = await findVendorDuplicate(vendorName.trim());
       if (dupError) {
         return NextResponse.json({ success: false, error: dupError }, { status: 409 });
       }
 
-      const { error } = await supabase
+      // vendor_code is DB-generated (trigger: V<current_max+1> via pfms_vendor_code_seq) —
+      // never supplied here. id similarly defaults to gen_random_uuid().
+      const { data, error } = await supabase
         .from("pfms_vendor-master")
         .insert({
-          id: randomUUID(),
-          "Vendor Code": vendorCode?.trim() || null,
-          "Vendor List": vendorName.trim()
-        });
+          vendor_name: vendorName.trim(),
+          gst_number: gstNumber.trim().toUpperCase(),
+          contact_number: contactNumber.trim(),
+          email_id: emailId?.trim() || null,
+          updated_by: updatedBy || null,
+        })
+        .select("id, vendor_code")
+        .single();
 
-      if (error) throw error;
-      return NextResponse.json({ success: true });
+      if (error) {
+        if ((error as any).code === "23505") {
+          return NextResponse.json({ success: false, error: `Vendor "${vendorName}" already exists.` }, { status: 409 });
+        }
+        throw error;
+      }
+      return NextResponse.json({ success: true, id: data.id, vendorCode: data.vendor_code });
     }
 
     if (action === "updateVendor") {
-      const { id, vendorCode, vendorName } = body;
+      const { id, vendorName, gstNumber, contactNumber, emailId, updatedBy } = body;
       if (!id) {
         return NextResponse.json({ success: false, error: "Missing id" }, { status: 400 });
       }
       if (!vendorName) {
         return NextResponse.json({ success: false, error: "Missing vendorName" }, { status: 400 });
       }
+      if (!gstNumber || !GST_PATTERN.test(gstNumber.trim().toUpperCase())) {
+        return NextResponse.json({ success: false, error: "A valid 15-character GST number is required" }, { status: 400 });
+      }
+      if (!contactNumber || !CONTACT_PATTERN.test(contactNumber.trim())) {
+        return NextResponse.json({ success: false, error: "A valid 10-digit contact number is required" }, { status: 400 });
+      }
+      if (emailId && !EMAIL_PATTERN.test(emailId.trim())) {
+        return NextResponse.json({ success: false, error: "Invalid email address" }, { status: 400 });
+      }
 
-      const dupError = await findVendorDuplicate(vendorName.trim(), vendorCode?.trim(), id);
+      const dupError = await findVendorDuplicate(vendorName.trim(), id);
       if (dupError) {
         return NextResponse.json({ success: false, error: dupError }, { status: 409 });
       }
@@ -957,12 +1000,20 @@ export async function POST(request: Request) {
       const { error } = await supabase
         .from("pfms_vendor-master")
         .update({
-          "Vendor Code": vendorCode?.trim() || null,
-          "Vendor List": vendorName.trim()
+          vendor_name: vendorName.trim(),
+          gst_number: gstNumber.trim().toUpperCase(),
+          contact_number: contactNumber.trim(),
+          email_id: emailId?.trim() || null,
+          updated_by: updatedBy || null,
         })
         .eq("id", id);
 
-      if (error) throw error;
+      if (error) {
+        if ((error as any).code === "23505") {
+          return NextResponse.json({ success: false, error: `Vendor "${vendorName}" already exists.` }, { status: 409 });
+        }
+        throw error;
+      }
       return NextResponse.json({ success: true });
     }
 
@@ -1033,14 +1084,14 @@ export async function POST(request: Request) {
 
       const { data: target, error: targetError } = await supabase
         .from("pfms_vendor-master")
-        .select('"Vendor List"')
+        .select("vendor_name")
         .eq("id", toVendorId)
         .maybeSingle();
       if (targetError) throw targetError;
       if (!target) {
         return NextResponse.json({ success: false, error: "Target vendor not found in Vendor Master" }, { status: 404 });
       }
-      const toName = target["Vendor List"];
+      const toName = target.vendor_name;
 
       // Same fix as renameItem above: match by the report's own indentNo set instead of
       // re-querying selectedVendorName with an exact-match `ilike`, which silently missed

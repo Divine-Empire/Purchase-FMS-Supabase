@@ -2,90 +2,90 @@
 
 import React from "react";
 import { Button } from "@/components/ui/button";
+import PaginatedTable from "@/components/paginated-table";
 import { cn } from "@/lib/utils";
 
 interface PurchaseReturnPendingProps {
   pending: any[];
-  handleOpenForm: (id: string) => void;
-  selectedPendingColumns: string[];
-  PENDING_COLUMNS: readonly { readonly key: string; readonly label: string }[];
+  onProcess: (record: any) => void;
+  columns: readonly { readonly key: string; readonly label: string }[];
   safeValue: (record: any, key: string) => React.ReactNode;
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (pageSize: number) => void;
+  loading?: boolean;
 }
+
+const MONO = new Set(["indentNumber", "liftNo"]);
 
 export default function PurchaseReturnPending({
   pending,
-  handleOpenForm,
-  selectedPendingColumns,
-  PENDING_COLUMNS,
+  onProcess,
+  columns,
   safeValue,
+  page,
+  pageSize,
+  totalCount,
+  onPageChange,
+  onPageSizeChange,
+  loading,
 }: PurchaseReturnPendingProps) {
-  if (pending.length === 0) {
+  if (!loading && pending.length === 0) {
     return (
-      <div className="py-20 flex flex-col items-center justify-center text-center bg-white border rounded-2xl shadow-sm">
-        <div className="w-20 h-20 bg-slate-50 rounded-full flex items-center justify-center mb-4 transition-transform hover:scale-110">
-          <span className="text-3xl text-slate-300">📦</span>
-        </div>
-        <h3 className="text-xl font-semibold text-slate-900">
-          No pending returns
-        </h3>
-        <p className="text-slate-500 mt-2 max-w-sm">
-          All rejected items have been processed or there are no QC rejections
-          currently.
+      <div className="flex-1 flex flex-col items-center justify-center text-center border border-border rounded-lg bg-card p-10">
+        <h3 className="text-lg font-semibold text-foreground">No pending returns</h3>
+        <p className="text-muted-foreground mt-1 text-sm max-w-sm">
+          All rejected items have been processed or there are no QC rejections currently.
         </p>
       </div>
     );
   }
 
   return (
-    <div className="overflow-x-auto overflow-y-auto max-h-[calc(100vh-320px)] custom-scrollbar bg-white border rounded-2xl shadow-xs">
-      <table className="w-full text-sm text-left border-separate border-spacing-0 min-w-[1200px]">
-        <thead className="bg-slate-900 border-none text-white text-center">
-          <tr className="bg-slate-900 text-white hover:bg-transparent">
-            <th className="sticky top-0 left-0 z-30 bg-slate-900 px-4 py-3 font-bold text-white border-b border-slate-800 text-[11px] uppercase tracking-wider w-24">
-              Actions
-            </th>
-            {PENDING_COLUMNS.filter((col) =>
-              selectedPendingColumns.includes(col.key)
-            ).map((col) => (
-              <th
-                key={col.key}
-                className="sticky top-0 z-20 bg-slate-900 px-4 py-3 font-bold text-white border-b border-slate-800 text-[11px] uppercase tracking-wider whitespace-nowrap text-center"
-              >
-                {col.label}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-slate-100">
-          {pending.map((record) => (
-            <tr
-              key={record.id}
-              className="even:bg-slate-50/30 hover:bg-indigo-50/20 transition-colors border-b border-slate-100 last:border-0 text-center"
+    <PaginatedTable
+      items={pending}
+      getRowKey={(rec: any) => rec.id}
+      recordLabel="records"
+      pageSizeOptions={[25, 50, 100]}
+      fillHeight
+      server={{ page, pageSize, totalCount, onPageChange, onPageSizeChange, loading }}
+      renderHeader={() => (
+        <tr className="hover:bg-transparent border-none bg-accent text-accent-foreground">
+          <th className="sticky left-0 z-40 bg-accent border-b border-border px-3 py-3 text-center font-bold uppercase text-[11px] tracking-wider">
+            Actions
+          </th>
+          {columns.map((c) => (
+            <th
+              key={c.key}
+              className="bg-accent border-b border-border text-center px-4 py-3 font-bold whitespace-nowrap uppercase text-[11px] tracking-wider"
             >
-              <td className="sticky left-0 z-10 bg-white group-hover:bg-indigo-50/10 px-4 py-2 whitespace-nowrap border-b border-slate-100 text-center">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => handleOpenForm(record.id)}
-                  className="h-8 bg-white hover:bg-blue-50 hover:text-blue-600 hover:border-blue-200 transition-all font-semibold px-3 text-xs shadow-2xs"
-                >
-                  Process
-                </Button>
-              </td>
-              {PENDING_COLUMNS.filter((col) =>
-                selectedPendingColumns.includes(col.key)
-              ).map((col) => (
-                <td
-                  key={col.key}
-                  className="px-4 py-2.5 text-slate-600 whitespace-nowrap border-b border-slate-100"
-                >
-                  {safeValue(record, col.key)}
-                </td>
-              ))}
-            </tr>
+              {c.label}
+            </th>
           ))}
-        </tbody>
-      </table>
-    </div>
+        </tr>
+      )}
+      renderRow={(rec: any) => (
+        <tr className="odd:bg-card even:bg-muted/30 hover:bg-accent/30 transition-colors">
+          <td className="sticky left-0 z-20 bg-card border-b border-border px-3 py-2 text-center">
+            <Button variant="outline" size="sm" onClick={() => onProcess(rec)} className="h-7 px-3 text-xs">
+              Process
+            </Button>
+          </td>
+          {columns.map((col) => (
+            <td
+              key={col.key}
+              className={cn(
+                "border-b border-border px-4 py-2 text-center text-foreground whitespace-nowrap",
+                MONO.has(col.key) && "font-mono"
+              )}
+            >
+              {safeValue(rec, col.key)}
+            </td>
+          ))}
+        </tr>
+      )}
+    />
   );
 }

@@ -72,8 +72,8 @@ async function fetchRawDashboardData(): Promise<RawDashboardData> {
             accountsVerification:"pfms_accounts-verification"(id),
             materialTesting:"pfms_material-testing"(id, qcDate, pendingQty, rejectedReturnQty, plannedPurchaseReturns),
             repairProcess:pfms_repair_process(id, failedQty, plannedPurchaseReturns),
-            purchaseReturn:"pfms_purchase-return"(sourceId, plannedReturnApproval),
-            returnApproval:"pfms_return-approval"(id),
+            purchaseReturn:"pfms_purchase-return"(id, sourceId, plannedReturnApproval),
+            returnApproval:"pfms_return-approval"(returnId),
             vendorPaymentDetails:"pfms_vendor-payment-details"(totalAmount, paidAmount, plannedDate),
             freightPaymentDetails:"pfms_freight-payment-details"(totalAmount, paidAmount, plannedDate)
           )
@@ -348,8 +348,6 @@ function computeDashboardData(
         const invoice = Array.isArray(lift.submitInvoice) ? lift.submitInvoice[0] : lift.submitInvoice;
         const accounts = Array.isArray(lift.accountsVerification) ? lift.accountsVerification[0] : lift.accountsVerification;
         const qc = Array.isArray(lift.materialTesting) ? lift.materialTesting[0] : lift.materialTesting;
-        const pr = Array.isArray(lift.purchaseReturn) ? lift.purchaseReturn[0] : lift.purchaseReturn;
-        const ra = Array.isArray(lift.returnApproval) ? lift.returnApproval[0] : lift.returnApproval;
         const vp = Array.isArray(lift.vendorPaymentDetails) ? lift.vendorPaymentDetails[0] : lift.vendorPaymentDetails;
         const fp = Array.isArray(lift.freightPaymentDetails) ? lift.freightPaymentDetails[0] : lift.freightPaymentDetails;
 
@@ -443,41 +441,27 @@ function computeDashboardData(
           }
         }
 
-        // STAGE 16: Purchase Return
-        // app/api/purchase-return/route.ts tracks two independent pending sources per
-        // lift, each keyed by its own sourceId (not just "this lift has no return yet"):
-        // (a) Material Testing's rejectedReturnQty (Direct QC Reject), and (b) Repair
-        // Process's failedQty (Repair Failed, from pfms_repair_process — a table the old
-        // dashboard logic never looked at). A return row is matched to its source via
-        // purchaseReturn.sourceId, not just "this lift has some return record".
+        // STAGE 16/17: Purchase Return counts one item per pending source row (every QC
+        // reject + every repair failure, keyed by sourceId); Return Approval one per return
+        // row without an approval (keyed by returnId). Same rules as pfms_sidebar_stage_counts.
         {
-          const returnRowsArr = lift.purchaseReturn;
-          const returnRows: any[] = Array.isArray(returnRowsArr) ? returnRowsArr : (returnRowsArr ? [returnRowsArr] : []);
+          const toArr = (v: any): any[] => (Array.isArray(v) ? v : v ? [v] : []);
+          const returnRows = toArr(lift.purchaseReturn);
           const processedSourceIds = new Set(returnRows.map((r: any) => r.sourceId).filter(Boolean));
-          const testingRow = qc; // lift.materialTesting[0], same row used for STAGE 15
-          const repairRowsArr = lift.repairProcess;
-          const repairRows: any[] = Array.isArray(repairRowsArr) ? repairRowsArr : (repairRowsArr ? [repairRowsArr] : []);
+          const isPendingSource = (r: any, qty: number) => qty > 0 && !!r.plannedPurchaseReturns && !processedSourceIds.has(r.id);
+          const pendingSources = [
+            ...toArr(lift.materialTesting).filter((r: any) => isPendingSource(r, r.rejectedReturnQty || 0)),
+            ...toArr(lift.repairProcess).filter((r: any) => isPendingSource(r, r.failedQty || 0)),
+          ];
+          stageCounts["Purchase Return"] += pendingSources.length;
+          stageOverdueCounts["Purchase Return"] += pendingSources.filter((r: any) => isPast(r.plannedPurchaseReturns)).length;
 
-          const hasPendingDirectReject = !!testingRow
-            && (testingRow.rejectedReturnQty || 0) > 0
-            && !processedSourceIds.has(testingRow.id);
-          const pendingRepairFailure = repairRows.find(
-            (r: any) => (r.failedQty || 0) > 0 && !processedSourceIds.has(r.id)
-          );
-
-          if (hasPendingDirectReject || pendingRepairFailure) {
-            stageCounts["Purchase Return"]++;
-            const plannedDate = hasPendingDirectReject
-              ? testingRow.plannedPurchaseReturns
-              : pendingRepairFailure?.plannedPurchaseReturns;
-            if (isPast(plannedDate)) stageOverdueCounts["Purchase Return"]++;
+          const approvedIds = new Set(toArr(lift.returnApproval).map((a: any) => a.returnId).filter(Boolean));
+          for (const r of returnRows) {
+            if (approvedIds.has(r.id)) continue;
+            stageCounts["Return Approval"]++;
+            if (isPast(r.plannedReturnApproval)) stageOverdueCounts["Return Approval"]++;
           }
-        }
-
-        // STAGE 17: Return Approval
-        if (pr && !ra) {
-          stageCounts["Return Approval"]++;
-          if (isPast(pr.plannedReturnApproval)) stageOverdueCounts["Return Approval"]++;
         }
 
         // STAGE 18: Vendor Payment

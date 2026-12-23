@@ -9,116 +9,49 @@ import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/planne
  * Material Testing has fully resolved AND some qty was routed to repair
  * (see pfms_lift_qc_resolution.repairPendingQty, synced from app/api/material-testing).
  *
- * Multi-round, same pattern as Material Testing: each POST adds to running
- * repairedQty/failedQty totals until the ledger's repairPendingQty hits 0. At that point:
- * - repairedQty is added to the lift's readyForNextQty (released to Serial Generation /
- *   Receipt in Tally via pfms_lift_qc_resolution.isFullyResolved + releasedAt)
- * - failedQty (still unrepairable) is routed to Purchase Return (plannedPurchaseReturns
- *   set on this row; Purchase Return reads it with source = "Repair Failed")
+ * Multi-round: each POST adds to running repairedQty/failedQty totals until the ledger's
+ * repairPendingQty hits 0. At that point the lift is released (isFullyResolved + releasedAt)
+ * and any failedQty is routed to Purchase Return (plannedPurchaseReturns, source "Repair Failed").
+ * Rows/counts and the submit live in SQL — see sql-queries/2026-12-23_repair-process-rpc-pagination.sql.
  */
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   try {
-    const { data: repairRows, error: repairError } = await supabase
-      .from("pfms_repair_process")
-      .select(`
-        *,
-        lift:pfms_lift!inner (
-          liftNo,
-          indent:pfms_indent_generation!inner (
-            indentNo,
-            itemName,
-            category,
-            warehouseLocation,
-            purchaser,
-            negotiation:pfms_negotiation ( selectedVendorName ),
-            poEntry:"pfms_po-entry" ( poNumber )
-          ),
-          materialReceived:"pfms_material-received" ( invoiceNumber, invoiceDate, receivedQty )
-        )
-      `) as any;
+    const { searchParams: params } = new URL(request.url);
+    const tab = params.get("tab") === "history" ? "completed" : "pending";
+    const page = Math.max(1, parseInt(params.get("page") || "1", 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(params.get("pageSize") || "25", 10) || 25));
+    const role = params.get("role") || "";
+    const search = (params.get("search") || "").trim().replace(/[\\%_]/g, "\\$&");
+    const filterParams = {
+      p_role: role,
+      p_access: role.toUpperCase() === "ADMIN" ? "ALL" : (params.get("records") || "ALL").trim().toUpperCase(),
+      p_location: params.get("location") || "All",
+      p_search: search || null,
+    };
 
-    if (repairError) throw repairError;
+    const [countsRes, pageRes] = await Promise.all([
+      supabase.rpc("pfms_repair_process_counts", filterParams).single(),
+      supabase.rpc("pfms_repair_process_page", {
+        ...filterParams,
+        p_tab: tab,
+        p_limit: pageSize,
+        p_offset: (page - 1) * pageSize,
+      }),
+    ]);
+    if (countsRes.error) throw countsRes.error;
+    if (pageRes.error) throw pageRes.error;
 
-    // Ledger rows keyed by liftNo — authoritative source for pending/repaired/failed qty
-    const { data: ledgerRows, error: ledgerError } = await supabase
-      .from("pfms_lift_qc_resolution")
-      .select("liftNo, repairPendingQty, repairedQty, repairFailedQty, isFullyResolved");
-    if (ledgerError) throw ledgerError;
-    const ledgerMap = new Map((ledgerRows || []).map((l: any) => [l.liftNo, l]));
-
-    // Material-testing context (partName, remarks, serialNumbers, images from the QC round
-    // that routed this lift to repair) keyed by liftNo
-    const { data: testingRows, error: testingError } = await supabase
-      .from("pfms_material-testing")
-      .select("liftNo, partName, remarks, serialNumbers, images, rejectedRepairQty");
-    if (testingError) throw testingError;
-    const testingMap = new Map((testingRows || []).map((t: any) => [t.liftNo, t]));
-
-    const pending: any[] = [];
-    const history: any[] = [];
-
-    for (const repair of (repairRows || [])) {
-      const lift = repair.lift || {};
-      const indent = lift.indent || {};
-      const negotiation = Array.isArray(indent.negotiation) ? (indent.negotiation[0] || {}) : (indent.negotiation || {});
-      const poEntry = Array.isArray(indent.poEntry) ? (indent.poEntry[0] || {}) : (indent.poEntry || {});
-      const matRecd = Array.isArray(lift.materialReceived) ? (lift.materialReceived[0] || {}) : (lift.materialReceived || {});
-      const ledger: any = ledgerMap.get(lift.liftNo) || {};
-      const testing: any = testingMap.get(lift.liftNo) || {};
-
-      const repairPendingQty = ledger.repairPendingQty ?? 0;
-      const totalRepairQty = testing.rejectedRepairQty || 0;
-
-      const itemData = {
-        indentNumber: indent.indentNo || "",
-        liftNo: lift.liftNo || "",
-        category: indent.category || "-",
-        itemName: indent.itemName || "-",
-        warehouse: indent.warehouseLocation || "-",
-        vendorName: negotiation.selectedVendorName || "-",
-        poNumber: poEntry.poNumber || "-",
-        invoiceNumber: matRecd.invoiceNumber || "-",
-        invoiceDate: matRecd.invoiceDate || "-",
-        totalRepairQty,
-        pendingQty: repairPendingQty,
-        repairedQty: repair.repairedQty || 0,
-        failedQty: repair.failedQty || 0,
-        repairDate: repair.repairDate || "",
-        repairBy: repair.repairBy || "",
-        remarks: repair.remarks || "-",
-        partName: testing.partName || "-",
-        serialNo: (testing.serialNumbers || []).join(", "),
-        images: (repair.images || []).join(","),
-        purchaser: indent.purchaser || null,
-      };
-
-      const mappedRecord = {
-        id: lift.liftNo,
-        rowIndex: lift.liftNo,
-        status: repairPendingQty > 0 ? "pending" : "completed",
-        data: itemData,
-      };
-
-      if (repairPendingQty > 0) {
-        pending.push(mappedRecord);
-      } else {
-        history.push(mappedRecord);
-      }
-    }
-
-    // Fetch cancellations
-    const { data: cancelledList } = await supabase
-      .from("pfms_order-cancellation")
-      .select("indentNo");
-    const cancelledNos = new Set((cancelledList || []).map((c: any) => c.indentNo));
-
-    const filteredPending = pending.filter((row: any) => !cancelledNos.has(row.data.indentNumber));
+    const pendingCount = Number((countsRes.data as any)?.pending_count) || 0;
+    const historyCount = Number((countsRes.data as any)?.history_count) || 0;
+    const data = ((pageRes.data as any[]) || []).map((row) => ({ id: row.id, status: row.status, data: row }));
 
     return NextResponse.json({
       success: true,
-      pending: filteredPending,
-      history,
+      data,
+      totalCount: tab === "pending" ? pendingCount : historyCount,
+      pendingCount,
+      historyCount,
     });
   } catch (error: any) {
     console.error("Error in repair-process GET:", error);
@@ -126,99 +59,45 @@ export async function GET() {
   }
 }
 
+// SQLSTATEs raised by pfms_repair_process_submit.
+const RPC_STATUS: Record<string, number> = { RP400: 400, RP404: 404, RP409: 409 };
+
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { liftNo, repairDate, repairBy, repairedQty, failedQty, remarks, images } = body;
+    const body = await request.json().catch(() => null);
+    const { liftNo, repairDate, repairBy, repairedQty, failedQty, remarks, images } = body || {};
+    const bad = (error: string) => NextResponse.json({ success: false, error }, { status: 400 });
 
-    if (!liftNo) {
-      return NextResponse.json({ success: false, error: "Missing liftNo" }, { status: 400 });
+    if (!liftNo || typeof liftNo !== "string") return bad("Missing liftNo");
+    const repaired = Number(repairedQty ?? 0);
+    const failed = Number(failedQty ?? 0);
+    if (!Number.isFinite(repaired) || !Number.isFinite(failed)) return bad("Repaired and failed qty must be numbers");
+    if (images != null && (!Array.isArray(images) || images.some((u) => typeof u !== "string"))) {
+      return bad("images must be an array of URLs");
+    }
+    if (repairDate && (!/^\d{4}-\d{2}-\d{2}$/.test(String(repairDate)) || isNaN(Date.parse(repairDate)))) return bad("repairDate must be YYYY-MM-DD");
+
+    // TS owns the TAT calendar; the RPC only applies it when the last round leaves failed qty.
+    const plannedPurchaseReturns = await calculatePlannedTime("purchase-return");
+
+    const { data, error } = await supabase.rpc("pfms_repair_process_submit", {
+      p_lift_no: liftNo,
+      p_repaired_qty: repaired,
+      p_failed_qty: failed,
+      p_repair_date: repairDate ? getLocalTimestamp(repairDate) : null,
+      p_repair_by: typeof repairBy === "string" ? repairBy : null,
+      p_remarks: typeof remarks === "string" ? remarks : null,
+      p_images: images || [],
+      p_planned_purchase_returns: plannedPurchaseReturns,
+      p_now: getLocalTimestamp(),
+    });
+    if (error) {
+      const status = RPC_STATUS[error.code];
+      if (status) return NextResponse.json({ success: false, error: error.message }, { status });
+      throw error;
     }
 
-    // 1. Fetch current repair-process record
-    const { data: currentRepair, error: fetchError } = await supabase
-      .from("pfms_repair_process")
-      .select("*")
-      .eq("liftNo", liftNo)
-      .maybeSingle();
-
-    if (fetchError) throw fetchError;
-    if (!currentRepair) {
-      return NextResponse.json({ success: false, error: `Repair record not found for lift ${liftNo}` }, { status: 404 });
-    }
-
-    // 2. Fetch current ledger record (authoritative for outstanding repair qty)
-    const { data: ledgerRow, error: ledgerFetchError } = await supabase
-      .from("pfms_lift_qc_resolution")
-      .select("*")
-      .eq("liftNo", liftNo)
-      .maybeSingle();
-
-    if (ledgerFetchError) throw ledgerFetchError;
-    if (!ledgerRow) {
-      return NextResponse.json({ success: false, error: `Qty-resolution ledger not found for lift ${liftNo}` }, { status: 404 });
-    }
-
-    // 3. Compute new quantities (multi-round, same accumulation pattern as Material Testing)
-    const oldRepaired = currentRepair.repairedQty || 0;
-    const oldFailed = currentRepair.failedQty || 0;
-    const roundRepaired = parseFloat(repairedQty) || 0;
-    const roundFailed = parseFloat(failedQty) || 0;
-
-    const newRepaired = oldRepaired + roundRepaired;
-    const newFailed = oldFailed + roundFailed;
-    const newRepairPendingQty = Math.max(0, (ledgerRow.repairPendingQty || 0) - (roundRepaired + roundFailed));
-
-    const now = getLocalTimestamp();
-    const newImages = [...(currentRepair.images || []), ...(images || [])];
-
-    // 4. Determine planned purchase returns — only once repair is fully resolved for this
-    // lift AND some qty turned out unrepairable.
-    let plannedPurchaseReturns = currentRepair.plannedPurchaseReturns;
-    if (newRepairPendingQty === 0 && newFailed > 0) {
-      plannedPurchaseReturns = await calculatePlannedTime("purchase-return");
-    }
-
-    // 5. Update the repair-process record
-    const { error: updateError } = await supabase
-      .from("pfms_repair_process")
-      .update({
-        timestamp: now,
-        repairDate: repairDate ? getLocalTimestamp(repairDate) : (currentRepair.repairDate || now),
-        repairBy: repairBy || currentRepair.repairBy,
-        repairedQty: newRepaired,
-        failedQty: newFailed,
-        remarks: remarks || currentRepair.remarks,
-        images: newImages,
-        plannedPurchaseReturns,
-        updatedAt: now,
-      })
-      .eq("liftNo", liftNo);
-
-    if (updateError) throw updateError;
-
-    // 6. Sync the qty-resolution ledger. Once repairPendingQty hits 0, the lift is fully
-    // resolved and Serial Generation / Receipt in Tally can pick it up (readyForNextQty =
-    // passedQty + repairedQty).
-    const fullyResolved = newRepairPendingQty === 0;
-    const ledgerUpdate: any = {
-      repairPendingQty: newRepairPendingQty,
-      repairedQty: newRepaired,
-      repairFailedQty: newFailed,
-      isFullyResolved: fullyResolved,
-      updatedAt: now,
-    };
-    if (fullyResolved && !ledgerRow.releasedAt) {
-      ledgerUpdate.releasedAt = now;
-    }
-
-    const { error: ledgerUpdateError } = await supabase
-      .from("pfms_lift_qc_resolution")
-      .update(ledgerUpdate)
-      .eq("liftNo", liftNo);
-    if (ledgerUpdateError) throw ledgerUpdateError;
-
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, data });
   } catch (error: any) {
     console.error("Error in repair-process POST:", error);
     return NextResponse.json({ success: false, error: error.message || "Submission failed" }, { status: 500 });

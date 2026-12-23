@@ -138,11 +138,21 @@ freight_payments AS (
     )
 ),
 return_approval AS (
-  SELECT count(*) c FROM pfms_lift l
+  -- One pending item per purchase-return row without an approval (matched by returnId).
+  SELECT count(*) c FROM "pfms_purchase-return" pr
+  JOIN pfms_lift l ON l."liftNo" = pr."liftNo"
   JOIN visible_indents vi ON vi."indentNo" = l."indentNo"
   WHERE l."indentNo" NOT IN (SELECT "indentNo" FROM cancelled_broad)
-    AND EXISTS (SELECT 1 FROM "pfms_purchase-return" pr WHERE pr."liftNo" = l."liftNo")
-    AND NOT EXISTS (SELECT 1 FROM "pfms_return-approval" ra WHERE ra."liftNo" = l."liftNo")
+    AND NOT EXISTS (SELECT 1 FROM "pfms_return-approval" ra WHERE ra."returnId" = pr.id)
+),
+repair_process AS (
+  SELECT count(*) c FROM pfms_repair_process r
+  JOIN pfms_lift l ON l."liftNo" = r."liftNo"
+  JOIN visible_indents vi ON vi."indentNo" = l."indentNo"
+  JOIN pfms_lift_qc_resolution q ON q."liftNo" = r."liftNo"
+  WHERE q."repairPendingQty" > 0
+    AND l."indentNo" NOT IN (SELECT "indentNo" FROM cancelled_indent_wide)
+    AND l."liftNo" NOT IN (SELECT "liftNo" FROM cancelled_lift)
 ),
 
 receipt_in_tally AS (
@@ -170,21 +180,18 @@ material_testing AS (
     AND COALESCE(qc."pendingQty", m."receivedQty", 0) > 0
 ),
 purchase_return AS (
-  SELECT count(*) c FROM pfms_lift l
+  -- One pending item per source row (every QC reject + every repair failure), same as the page.
+  SELECT count(*) c FROM (
+    SELECT mt.id, mt."liftNo" FROM "pfms_material-testing" mt
+    WHERE mt."rejectedReturnQty" > 0 AND mt."plannedPurchaseReturns" IS NOT NULL
+    UNION ALL
+    SELECT r.id, r."liftNo" FROM pfms_repair_process r
+    WHERE r."failedQty" > 0 AND r."plannedPurchaseReturns" IS NOT NULL
+  ) s
+  JOIN pfms_lift l ON l."liftNo" = s."liftNo"
   JOIN visible_indents vi ON vi."indentNo" = l."indentNo"
   WHERE l."indentNo" NOT IN (SELECT "indentNo" FROM cancelled_broad)
-    AND (
-      EXISTS (
-        SELECT 1 FROM material_testing_latest qc
-        WHERE qc."liftNo" = l."liftNo" AND qc."rejectedReturnQty" > 0
-          AND NOT EXISTS (SELECT 1 FROM "pfms_purchase-return" pr WHERE pr."liftNo" = l."liftNo" AND pr."sourceId" = qc.id)
-      )
-      OR EXISTS (
-        SELECT 1 FROM pfms_repair_process r
-        WHERE r."liftNo" = l."liftNo" AND r."failedQty" > 0
-          AND NOT EXISTS (SELECT 1 FROM "pfms_purchase-return" pr WHERE pr."liftNo" = l."liftNo" AND pr."sourceId" = r.id)
-      )
-    )
+    AND NOT EXISTS (SELECT 1 FROM "pfms_purchase-return" pr WHERE pr."sourceId" = s.id)
 ),
 -- Global, not purchaser-scoped (matches the dashboard route's own comment) — p_role/p_access
 -- are intentionally ignored here, only the broad cancellation exclusion applies.
@@ -223,6 +230,7 @@ UNION ALL SELECT 'Freight Payments', c FROM freight_payments
 UNION ALL SELECT 'Return Approval', c FROM return_approval
 UNION ALL SELECT 'Receipt in Tally', c FROM receipt_in_tally
 UNION ALL SELECT 'Material Testing', c FROM material_testing
+UNION ALL SELECT 'Repair Process', c FROM repair_process
 UNION ALL SELECT 'Purchase Return', c FROM purchase_return
 UNION ALL SELECT 'Warranty Claim', c FROM warranty_claim;
 $$;

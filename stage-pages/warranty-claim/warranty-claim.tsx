@@ -377,9 +377,9 @@ export default function WarrantyClaim() {
             <TabsList className="bg-muted p-1 rounded-xl h-auto inline-flex items-center gap-1 border border-border max-w-full overflow-x-auto shadow-2xs">
               {([
                 { value: "pending", label: "Pending", Icon: ClipboardList, active: "text-red-600", idle: "bg-red-100 text-red-700" },
-                { value: "expired", label: "Warranty Expired", Icon: CalendarX, active: "text-slate-700", idle: "bg-slate-200 text-slate-700" },
                 { value: "closurePending", label: "Closure Pending", Icon: AlertCircle, active: "text-amber-600", idle: "bg-amber-100 text-amber-700" },
                 { value: "history", label: "History", Icon: History, active: "text-emerald-600", idle: "bg-green-100 text-green-800" },
+                { value: "expired", label: "Warranty Expired", Icon: CalendarX, active: "text-slate-700", idle: "bg-slate-200 text-slate-700" },
               ] as const).map(({ value, label, Icon, active, idle }) => (
                 <TabsTrigger
                   key={value}

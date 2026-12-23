@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { TableCell, TableHead, TableRow } from "@/components/ui/table";
-import { ShieldAlert } from "lucide-react";
+import { ChevronRight, ShieldAlert } from "lucide-react";
 import { cn, isWarrantyExpiringSoon } from "@/lib/utils";
 import PaginatedTable from "@/components/paginated-table";
 import type { ColumnOption } from "@/components/column-selector";
@@ -39,6 +39,10 @@ export default function WarrantyClaimTable({
     }
     return [...map].map(([indentNo, items]) => ({ indentNo, items }));
   }, [rows]);
+  // Groups start collapsed; user expands per indent.
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const toggle = (k: string) =>
+    setExpanded((s) => { const n = new Set(s); n.has(k) ? n.delete(k) : n.add(k); return n; });
 
   if (!loading && rows.length === 0) {
     return (
@@ -80,17 +84,23 @@ export default function WarrantyClaimTable({
       )}
       renderRow={(g) => (
         <>
-          <TableRow className="bg-muted hover:bg-muted">
-            <TableCell colSpan={colSpan} className="border-b border-border px-4 py-1.5 text-left">
-              <span className="sticky left-4 inline-flex items-center gap-2 text-xs font-semibold text-foreground">
+          <TableRow className="bg-muted hover:bg-muted/70">
+            <TableCell colSpan={colSpan} className="border-b border-border p-0 text-left">
+              <button
+                type="button"
+                aria-expanded={expanded.has(g.indentNo)}
+                onClick={() => toggle(g.indentNo)}
+                className="sticky left-0 inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold text-foreground cursor-pointer focus-visible:outline-2 focus-visible:outline-ring"
+              >
+                <ChevronRight className={cn("w-4 h-4 transition-transform", expanded.has(g.indentNo) && "rotate-90")} />
                 {g.indentNo}
                 <span className="rounded-full bg-card border border-border px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
                   {g.items.length} serial{g.items.length > 1 ? "s" : ""}
                 </span>
-              </span>
+              </button>
             </TableCell>
           </TableRow>
-          {g.items.map((rec: any) => {
+          {expanded.has(g.indentNo) && g.items.map((rec: any) => {
             const isCritical = highlightExpiring && isWarrantyExpiringSoon(rec.data.warrantyEnd);
             return (
               <TableRow

@@ -121,6 +121,7 @@ function mapRpcRow(row: any) {
     history: row.has_approval ? [{ stage: 1, date: row.approval_timestamp || row.created_at, data: {} }] : [],
     data: {
       indentNumber: row.indentNo,
+      createdAt: row.created_at,
       createdBy: row.createdBy,
       category: row.category,
       warehouseLocation: row.warehouseLocation,

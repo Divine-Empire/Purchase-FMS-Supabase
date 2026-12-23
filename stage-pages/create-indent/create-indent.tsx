@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { LayoutGrid, Search, PlusCircle, ClipboardList, History as HistoryIcon, Loader2, SlidersHorizontal, X } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, formatDateTimeDash } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { useWarehouseOptions } from "@/hooks/use-warehouse-options";
 import { useDebounce } from "@/hooks/use-debounce";
@@ -26,6 +26,7 @@ import CreateIndentHistory from "./create-indent-history";
 const PENDING_COLUMNS = [
   { key: "actions", label: "Actions" },
   { key: "indentNumber", label: "Indent" },
+  { key: "createdAt", label: "Indent Creation Date" },
   { key: "createdBy", label: "Created By" },
   { key: "category", label: "Category" },
   { key: "warehouseLocation", label: "Warehouse" },
@@ -40,6 +41,7 @@ const PENDING_COLUMNS = [
 
 const HISTORY_COLUMNS = [
   { key: "indentNumber", label: "Indent" },
+  { key: "createdAt", label: "Indent Creation Date" },
   { key: "createdBy", label: "Created By" },
   { key: "category", label: "Category" },
   { key: "warehouseLocation", label: "Warehouse" },
@@ -53,10 +55,11 @@ const HISTORY_COLUMNS = [
 ] as const;
 
 // Shared cell renderer for both the Pending and History tables (see create-indent-pending.tsx /
-// create-indent-history.tsx) — keeps the leadTime/attachment/status formatting in one place.
+// create-indent-history.tsx) â€” keeps the leadTime/attachment/status formatting in one place.
 export function renderIndentCell(data: any, key: string): React.ReactNode {
   const val = data?.[key];
   if (key === "leadTime") return val ? `${val} days` : "-";
+  if (key === "createdAt") return formatDateTimeDash(val);
   if (key === "attachment") {
     if (!val) return "-";
     return (
@@ -119,7 +122,7 @@ export default function Stage1() {
 
   const debouncedSearch = useDebounce(searchTerm, 400);
 
-  // Any filter change invalidates both tabs' current page (server-side filtering/pagination —
+  // Any filter change invalidates both tabs' current page (server-side filtering/pagination â€”
   // see app/api/create-indent/route.ts's pfms_create_indent_page/_counts RPCs).
   useEffect(() => {
     setPendingPage(1);
@@ -157,7 +160,7 @@ export default function Stage1() {
     return () => controller.abort();
   }, [activeTab, pendingPage, historyPage, pendingPageSize, historyPageSize, debouncedSearch, locationFilter, indentFilter, refreshNonce, role, recordsAccess]);
 
-  // Bumps refreshNonce to re-fetch the active tab + both counts after a create/update —
+  // Bumps refreshNonce to re-fetch the active tab + both counts after a create/update â€”
   // kept async (not awaited by its effect) so callers can still `await fetchData()`.
   const fetchData = async () => {
     setRefreshNonce((n) => n + 1);

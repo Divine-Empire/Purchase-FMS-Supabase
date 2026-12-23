@@ -159,10 +159,11 @@ export function isWarrantyExpiringSoon(expiryDate: string | Date | null | undefi
   try {
     const d = expiryDate instanceof Date ? expiryDate : parseSheetDate(expiryDate);
     if (!d || isNaN(d.getTime())) return false;
-    const today = new Date();
-    const oneMonthFromNow = new Date();
-    oneMonthFromNow.setMonth(today.getMonth() + 1);
-    return d <= oneMonthFromNow;
+    // Same window as pfms_warranty_claim_rows' expiring filter: end date <= today + 30 days.
+    const limit = new Date();
+    limit.setHours(23, 59, 59, 999);
+    limit.setDate(limit.getDate() + 30);
+    return d <= limit;
   } catch (e) {
     return false;
   }

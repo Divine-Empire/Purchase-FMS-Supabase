@@ -201,6 +201,8 @@ warranty_claim AS (
       SELECT count(*) FROM "pfms_serial-number" sn
       JOIN pfms_lift l ON l."liftNo" = sn."liftNo"
       WHERE sn."plannedWarrantyClaim" IS NOT NULL
+        -- Only in-warranty serials are claimable; expired (view-only tab) and no-date ones are not counted.
+        AND sn."warrantyExpiry" >= (now() AT TIME ZONE 'Asia/Kolkata')::date
         AND NOT EXISTS (SELECT 1 FROM "pfms_warranty-claim" wc WHERE wc."serialNo" = sn."serialNo")
         AND l."indentNo" NOT IN (SELECT "indentNo" FROM cancelled_broad)
     )

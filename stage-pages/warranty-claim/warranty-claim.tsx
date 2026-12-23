@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -21,6 +21,7 @@ import {
   AlertCircle,
   SlidersHorizontal,
   X,
+  CalendarX,
 } from "lucide-react";
 import { parseSheetDate, formatDateTimeDash, cn } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
@@ -31,8 +32,7 @@ import { useColumnVisibility } from "@/hooks/use-column-visibility";
 import { ColumnSelector } from "@/components/column-selector";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
-import WarrantyClaimPending from "./warranty-claim-pending";
-import WarrantyClaimHistory from "./warranty-claim-history";
+import WarrantyClaimTable from "./warranty-claim-table";
 
 const PENDING_COLUMNS = [
   { key: "indentNo", label: "Indent No." },
@@ -68,30 +68,20 @@ const HISTORY_COLUMNS = [
   { key: "warrantyEnd", label: "Warranty End" },
 ] as const;
 
-type WarrantyTab = "pending" | "closurePending" | "history";
+type WarrantyTab = "pending" | "expired" | "closurePending" | "history";
+const PER_TAB = <T,>(v: T): Record<WarrantyTab, T> => ({ pending: v, expired: v, closurePending: v, history: v });
 
 export default function WarrantyClaim() {
   const { role, records: recordsAccess } = useAuth();
   const [activeTab, setActiveTab] = useState<WarrantyTab>("pending");
 
-  const [pendingRows, setPendingRows] = useState<any[]>([]);
-  const [closureRows, setClosureRows] = useState<any[]>([]);
-  const [historyRows, setHistoryRows] = useState<any[]>([]);
+  const [rows, setRows] = useState<Record<WarrantyTab, any[]>>(PER_TAB<any[]>([]));
+  // counts = serials (tab badges); groupTotals = indent groups (pagination)
+  const [counts, setCounts] = useState<Record<WarrantyTab, number>>(PER_TAB(0));
+  const [groupTotals, setGroupTotals] = useState<Record<WarrantyTab, number>>(PER_TAB(0));
 
-  const [pendingCount, setPendingCount] = useState(0);
-  const [closureCount, setClosureCount] = useState(0);
-  const [historyCount, setHistoryCount] = useState(0);
-
-  const [pages, setPages] = useState<Record<WarrantyTab, number>>({
-    pending: 1,
-    closurePending: 1,
-    history: 1,
-  });
-  const [pageSizes, setPageSizes] = useState<Record<WarrantyTab, number>>({
-    pending: 25,
-    closurePending: 25,
-    history: 25,
-  });
+  const [pages, setPages] = useState<Record<WarrantyTab, number>>(PER_TAB(1));
+  const [pageSizes, setPageSizes] = useState<Record<WarrantyTab, number>>(PER_TAB(25));
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
 
@@ -104,30 +94,21 @@ export default function WarrantyClaim() {
   const [filterDialogOpen, setFilterDialogOpen] = useState(false);
   const activeFilterCount = (indentFilter !== "no_filter" ? 1 : 0) + (locationFilter !== "All" ? 1 : 0);
 
-  const pendingCols = useColumnVisibility("pfms_warranty_claim_cols_pending", PENDING_COLUMNS);
-  const closureCols = useColumnVisibility("pfms_warranty_claim_cols_closure", CLOSURE_PENDING_COLUMNS);
-  const historyCols = useColumnVisibility("pfms_warranty_claim_cols_history", HISTORY_COLUMNS);
-  const activeColPanel =
-    activeTab === "pending" ? pendingCols : activeTab === "closurePending" ? closureCols : historyCols;
-  const activeColDefs =
-    activeTab === "pending"
-      ? PENDING_COLUMNS
-      : activeTab === "closurePending"
-        ? CLOSURE_PENDING_COLUMNS
-        : HISTORY_COLUMNS;
-
-  const visiblePendingCols = useMemo(
-    () => PENDING_COLUMNS.filter((c) => pendingCols.visible[c.key] !== false),
-    [pendingCols.visible]
-  );
-  const visibleClosureCols = useMemo(
-    () => CLOSURE_PENDING_COLUMNS.filter((c) => closureCols.visible[c.key] !== false),
-    [closureCols.visible]
-  );
-  const visibleHistoryCols = useMemo(
-    () => HISTORY_COLUMNS.filter((c) => historyCols.visible[c.key] !== false),
-    [historyCols.visible]
-  );
+  const colPanels = {
+    pending: useColumnVisibility("pfms_warranty_claim_cols_pending", PENDING_COLUMNS),
+    expired: useColumnVisibility("pfms_warranty_claim_cols_expired", PENDING_COLUMNS),
+    closurePending: useColumnVisibility("pfms_warranty_claim_cols_closure", CLOSURE_PENDING_COLUMNS),
+    history: useColumnVisibility("pfms_warranty_claim_cols_history", HISTORY_COLUMNS),
+  };
+  const COL_DEFS: Record<WarrantyTab, readonly { key: string; label: string }[]> = {
+    pending: PENDING_COLUMNS,
+    expired: PENDING_COLUMNS,
+    closurePending: CLOSURE_PENDING_COLUMNS,
+    history: HISTORY_COLUMNS,
+  };
+  const activeColPanel = colPanels[activeTab];
+  const activeColDefs = COL_DEFS[activeTab];
+  const visibleCols = (t: WarrantyTab) => COL_DEFS[t].filter((c) => colPanels[t].visible[c.key] !== false);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isClosureModalOpen, setIsClosureModalOpen] = useState(false);
@@ -152,7 +133,7 @@ export default function WarrantyClaim() {
   const sortDir = indentFilter === "decreasing" ? "desc" : "asc";
 
   useEffect(() => {
-    setPages({ pending: 1, closurePending: 1, history: 1 });
+    setPages(PER_TAB(1));
   }, [debouncedSearch, showExpiringOnly, sortDir, locationFilter]);
 
   useEffect(() => {
@@ -178,13 +159,14 @@ export default function WarrantyClaim() {
           toast.error(json.error || "Failed to load warranty claims");
           return;
         }
-        if (activeTab === "pending") setPendingRows(json.data || []);
-        else if (activeTab === "closurePending") setClosureRows(json.data || []);
-        else setHistoryRows(json.data || []);
-
-        setPendingCount(json.pendingCount || 0);
-        setClosureCount(json.closurePendingCount || 0);
-        setHistoryCount(json.historyCount || 0);
+        setRows((prev) => ({ ...prev, [activeTab]: json.data || [] }));
+        setGroupTotals((prev) => ({ ...prev, [activeTab]: json.totalCount || 0 }));
+        setCounts({
+          pending: json.pendingCount || 0,
+          expired: json.expiredCount || 0,
+          closurePending: json.closurePendingCount || 0,
+          history: json.historyCount || 0,
+        });
       })
       .catch((e) => {
         if (e.name !== "AbortError") {
@@ -393,60 +375,36 @@ export default function WarrantyClaim() {
         <div className="shrink-0">
           <div className="flex flex-wrap items-center gap-2">
             <TabsList className="bg-muted p-1 rounded-xl h-auto inline-flex items-center gap-1 border border-border max-w-full overflow-x-auto shadow-2xs">
-              <TabsTrigger
-                value="pending"
-                className="text-xs sm:text-sm py-1.5 px-2.5 sm:px-3.5 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-sm inline-flex items-center gap-1.5 sm:gap-2 whitespace-nowrap shrink-0 transition-all cursor-pointer text-foreground"
-              >
-                <ClipboardList className="w-4 h-4 opacity-80 shrink-0" />
-                <span className="font-bold">Pending</span>
-                <Badge
-                  variant="secondary"
-                  className={cn(
-                    "px-2 py-0.5 font-extrabold rounded-full text-[11px] min-w-[22px] text-center border-none",
-                    activeTab === "pending" ? "bg-white text-red-600" : "bg-red-100 text-red-700"
-                  )}
+              {([
+                { value: "pending", label: "Pending", Icon: ClipboardList, active: "text-red-600", idle: "bg-red-100 text-red-700" },
+                { value: "expired", label: "Warranty Expired", Icon: CalendarX, active: "text-slate-700", idle: "bg-slate-200 text-slate-700" },
+                { value: "closurePending", label: "Closure Pending", Icon: AlertCircle, active: "text-amber-600", idle: "bg-amber-100 text-amber-700" },
+                { value: "history", label: "History", Icon: History, active: "text-emerald-600", idle: "bg-green-100 text-green-800" },
+              ] as const).map(({ value, label, Icon, active, idle }) => (
+                <TabsTrigger
+                  key={value}
+                  value={value}
+                  className="text-xs sm:text-sm py-1.5 px-2.5 sm:px-3.5 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-sm inline-flex items-center gap-1.5 sm:gap-2 whitespace-nowrap shrink-0 transition-all cursor-pointer text-foreground"
                 >
-                  {pendingCount}
-                </Badge>
-              </TabsTrigger>
-              <TabsTrigger
-                value="closurePending"
-                className="text-xs sm:text-sm py-1.5 px-2.5 sm:px-3.5 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-sm inline-flex items-center gap-1.5 sm:gap-2 whitespace-nowrap shrink-0 transition-all cursor-pointer text-foreground"
-              >
-                <AlertCircle className="w-4 h-4 opacity-80 shrink-0" />
-                <span className="font-bold">Closure Pending</span>
-                <Badge
-                  variant="secondary"
-                  className={cn(
-                    "px-2 py-0.5 font-extrabold rounded-full text-[11px] min-w-[22px] text-center border-none",
-                    activeTab === "closurePending" ? "bg-white text-amber-600" : "bg-amber-100 text-amber-700"
-                  )}
-                >
-                  {closureCount}
-                </Badge>
-              </TabsTrigger>
-              <TabsTrigger
-                value="history"
-                className="text-xs sm:text-sm py-1.5 px-2.5 sm:px-3.5 rounded-lg data-[state=active]:bg-sidebar-primary data-[state=active]:text-sidebar-primary-foreground data-[state=active]:shadow-sm inline-flex items-center gap-1.5 sm:gap-2 whitespace-nowrap shrink-0 transition-all cursor-pointer text-foreground"
-              >
-                <History className="w-4 h-4 opacity-80 shrink-0" />
-                <span className="font-bold">History</span>
-                <Badge
-                  variant="secondary"
-                  className={cn(
-                    "px-2 py-0.5 font-bold rounded-full text-[11px] min-w-[22px] text-center border-none",
-                    activeTab === "history" ? "bg-white text-emerald-600" : "bg-green-100 text-green-800"
-                  )}
-                >
-                  {historyCount}
-                </Badge>
-              </TabsTrigger>
+                  <Icon className="w-4 h-4 opacity-80 shrink-0" />
+                  <span className="font-bold">{label}</span>
+                  <Badge
+                    variant="secondary"
+                    className={cn(
+                      "px-2 py-0.5 font-extrabold rounded-full text-[11px] min-w-[22px] text-center border-none",
+                      activeTab === value ? `bg-white ${active}` : idle
+                    )}
+                  >
+                    {counts[value]}
+                  </Badge>
+                </TabsTrigger>
+              ))}
             </TabsList>
 
             <div className="relative w-full sm:flex-1 sm:min-w-[180px] sm:max-w-xs">
               <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
               <Input
-                placeholder="Search Indent, Item, Vendor, Serial..."
+                placeholder="Search Indent, Lift, Serial No..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 className="h-9 pl-9 bg-card border-input focus:ring-ring focus:border-ring"
@@ -461,6 +419,9 @@ export default function WarrantyClaim() {
                 setShowExpiringOnly((v) => !v);
                 if (activeTab !== "pending") setActiveTab("pending");
               }}
+              title="Warranty ending within 30 days"
+              aria-label="Show warranty ending within 30 days"
+              aria-pressed={showExpiringOnly}
               className={cn(
                 "h-9 px-3 shrink-0 inline-flex items-center gap-1.5 font-medium",
                 showExpiringOnly
@@ -469,7 +430,6 @@ export default function WarrantyClaim() {
               )}
             >
               <ShieldAlert className={cn("w-4 h-4", showExpiringOnly && "animate-pulse")} />
-              <span>Recent Expiring</span>
             </Button>
 
             <button
@@ -478,7 +438,6 @@ export default function WarrantyClaim() {
               className="inline-flex h-9 shrink-0 items-center gap-2 rounded-md border border-input bg-card px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
             >
               <SlidersHorizontal className="h-4 w-4" />
-              Filters
               {activeFilterCount > 0 && (
                 <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">{activeFilterCount}</span>
               )}
@@ -525,7 +484,8 @@ export default function WarrantyClaim() {
                     <SelectTrigger className="w-full border-input bg-card">
                       <SelectValue placeholder="No Filter" />
                     </SelectTrigger>
-                    <SelectContent>
+                    {/* z above the z-[200] overlay, else the list opens behind it */}
+                    <SelectContent className="z-[250]">
                       <SelectItem value="no_filter">No Filter</SelectItem>
                       <SelectItem value="increasing">Increasing</SelectItem>
                       <SelectItem value="decreasing">Decreasing</SelectItem>
@@ -539,7 +499,7 @@ export default function WarrantyClaim() {
                     <SelectTrigger className="w-full border-input bg-card">
                       <SelectValue placeholder="All Locations" />
                     </SelectTrigger>
-                    <SelectContent>
+                    <SelectContent className="z-[250]">
                       <SelectItem value="All">All Locations</SelectItem>
                       {warehouseOptions.map((loc) => (
                         <SelectItem key={loc} value={loc}>{loc}</SelectItem>
@@ -570,63 +530,32 @@ export default function WarrantyClaim() {
         )}
 
         <div className="flex-1 min-h-0">
-          <TabsContent value="pending" className="mt-0 outline-none h-full">
-            <WarrantyClaimPending
-              rows={pendingRows}
-              mode="pending"
-              visibleColumns={visiblePendingCols}
-              renderCell={renderCell}
-              onAction={onAction}
-              fillHeight
-              page={pages.pending}
-              pageSize={pageSizes.pending}
-              totalCount={pendingCount}
-              onPageChange={(p) => setPages((prev) => ({ ...prev, pending: p }))}
-              onPageSizeChange={(s) => {
-                setPageSizes((prev) => ({ ...prev, pending: s }));
-                setPages((prev) => ({ ...prev, pending: 1 }));
-              }}
-              loading={isLoading && activeTab === "pending"}
-            />
-          </TabsContent>
-
-          <TabsContent value="closurePending" className="mt-0 outline-none h-full">
-            <WarrantyClaimPending
-              rows={closureRows}
-              mode="closurePending"
-              visibleColumns={visibleClosureCols}
-              renderCell={renderCell}
-              onAction={onClosureAction}
-              fillHeight
-              page={pages.closurePending}
-              pageSize={pageSizes.closurePending}
-              totalCount={closureCount}
-              onPageChange={(p) => setPages((prev) => ({ ...prev, closurePending: p }))}
-              onPageSizeChange={(s) => {
-                setPageSizes((prev) => ({ ...prev, closurePending: s }));
-                setPages((prev) => ({ ...prev, closurePending: 1 }));
-              }}
-              loading={isLoading && activeTab === "closurePending"}
-            />
-          </TabsContent>
-
-          <TabsContent value="history" className="mt-0 outline-none h-full">
-            <WarrantyClaimHistory
-              history={historyRows}
-              visibleColumns={visibleHistoryCols}
-              renderCell={renderCell}
-              fillHeight
-              page={pages.history}
-              pageSize={pageSizes.history}
-              totalCount={historyCount}
-              onPageChange={(p) => setPages((prev) => ({ ...prev, history: p }))}
-              onPageSizeChange={(s) => {
-                setPageSizes((prev) => ({ ...prev, history: s }));
-                setPages((prev) => ({ ...prev, history: 1 }));
-              }}
-              loading={isLoading && activeTab === "history"}
-            />
-          </TabsContent>
+          {([
+            { tab: "pending", empty: showExpiringOnly ? "No warranty ending in the next 30 days" : "No pending Warranty Claims", action: { label: "Claim", onClick: onAction } },
+            { tab: "expired", empty: "No expired warranties" },
+            { tab: "closurePending", empty: "No pending closures", action: { label: "Update", onClick: onClosureAction } },
+            { tab: "history", empty: "No completed Warranty Claims" },
+          ] as { tab: WarrantyTab; empty: string; action?: { label: string; onClick: (r: any) => void } }[]).map(({ tab, empty, action }) => (
+            <TabsContent key={tab} value={tab} className="mt-0 outline-none h-full">
+              <WarrantyClaimTable
+                rows={rows[tab]}
+                emptyText={empty}
+                visibleColumns={visibleCols(tab)}
+                renderCell={renderCell}
+                action={action}
+                highlightExpiring={tab === "pending"}
+                page={pages[tab]}
+                pageSize={pageSizes[tab]}
+                totalCount={groupTotals[tab]}
+                onPageChange={(p) => setPages((prev) => ({ ...prev, [tab]: p }))}
+                onPageSizeChange={(s) => {
+                  setPageSizes((prev) => ({ ...prev, [tab]: s }));
+                  setPages((prev) => ({ ...prev, [tab]: 1 }));
+                }}
+                loading={isLoading && activeTab === tab}
+              />
+            </TabsContent>
+          ))}
         </div>
       </Tabs>
 

@@ -134,6 +134,8 @@ async function fetchRawDashboardData(): Promise<RawDashboardData> {
             lift:pfms_lift!inner(indent:pfms_indent_generation!inner(indentNo))
           `)
           .not("plannedWarrantyClaim", "is", null)
+          // Same rule as pfms_sidebar_stage_counts: only in-warranty serials (end date >= today IST).
+          .gte("warrantyExpiry", new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }))
           .range(wPage * wPageSize, (wPage + 1) * wPageSize - 1) as any;
 
         if (pageError) throw pageError;

@@ -55,7 +55,9 @@ export default function SerialGenerationHistory({
                   key={col.key}
                   className="border-b border-border px-4 py-2 text-center text-foreground whitespace-nowrap"
                 >
-                  {col.key === "actions" ? (
+                  {col.key === "actions" && rec.data.skipped ? (
+                    <span className="px-2 py-0.5 rounded text-[11px] font-bold uppercase bg-muted text-muted-foreground">Skipped</span>
+                  ) : col.key === "actions" ? (
                     <div className="flex items-center justify-center gap-1">
                       <Button
                         variant="ghost"

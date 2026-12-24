@@ -141,6 +141,7 @@ const HISTORY_COLUMNS = [
 
 interface WarrantyEntry {
     serialNo: string;
+    auto?: boolean;
 }
 
 const toBase64 = (blob: Blob): Promise<string> =>
@@ -486,7 +487,9 @@ export default function SerialGeneration() {
     // (see handleCheckboxChange), so this map stays small.
     const [selectedRecordsMap, setSelectedRecordsMap] = useState<Map<string, any>>(new Map());
     const [selectedInvoiceGroup, setSelectedInvoiceGroup] = useState<string | null>(null);
-    const [isAutoMode, setIsAutoMode] = useState(false);
+    // Per-lift choices, keyed by record id; missing = default (see isRecGenerating / isRecAuto).
+    const [generateMap, setGenerateMap] = useState<Record<string, boolean>>({});
+    const [autoMap, setAutoMap] = useState<Record<string, boolean>>({});
     const [vendorCodes, setVendorCodes] = useState<Record<string, string>>({});
     const [itemCodeMap, setItemCodeMap] = useState<Record<string, string>>({});
     // item name -> lto_item_commons.srn_required. Missing entry = not required (unmatched/unknown item).
@@ -971,16 +974,17 @@ export default function SerialGeneration() {
         }
     };
 
-    // Per-unit serials are only mandatory for items flagged srn_required=true on their
-    // lto_item_commons (name-matched); everything else just gets one auto-sequenced
-    // reference number for the whole lift, same as the old manual "No" toggle did.
+    // Serials are mandatory for items flagged srn_required=true on their lto_item_commons
+    // (name-matched). Other lifts can be skipped (the default) or generated; if generated,
+    // Auto is the default mode. Mandatory lifts default to Manual.
     const isRecSerialRequired = useCallback((rec: any) => srnRequiredMap[rec.data.itemName] === true, [srnRequiredMap]);
-    // Gates the Auto/Manual mode button — pointless once nothing in the batch needs per-unit serials.
-    const anySelectedRequireSerial = useMemo(() => selectedRecords.some(isRecSerialRequired), [selectedRecords, isRecSerialRequired]);
+    const isRecGenerating = useCallback((rec: any) => isRecSerialRequired(rec) || generateMap[rec.id] === true, [isRecSerialRequired, generateMap]);
+    const isRecAuto = useCallback((rec: any) => autoMap[rec.id] ?? !isRecSerialRequired(rec), [autoMap, isRecSerialRequired]);
 
     const openForm = useCallback((records: any[]) => {
         setSelectedRecords(records);
-        setIsAutoMode(false);
+        setGenerateMap({});
+        setAutoMap({});
         setStartingSequence(1);
 
         const newEntriesMap: Record<string, WarrantyEntry[]> = {};
@@ -996,6 +1000,7 @@ export default function SerialGeneration() {
             const qty = Math.max(1, parseInt(rec.data.receivedQty) || 1);
             newEntriesMap[rec.id] = Array.from({ length: qty }, () => ({
                 serialNo: prefix,
+                auto: false,
             }));
         });
         setEntriesMap(newEntriesMap);
@@ -1016,47 +1021,38 @@ export default function SerialGeneration() {
     useEffect(() => {
         if (selectedRecords.length === 0) return;
 
-        const newEntriesMap: Record<string, WarrantyEntry[]> = {};
-        let currentSeq = startingSequence;
+        // Updater form so serials already typed on Manual lifts survive other lifts' toggles.
+        setEntriesMap((prevMap) => {
+            const newEntriesMap: Record<string, WarrantyEntry[]> = {};
+            let currentSeq = startingSequence;
 
-        selectedRecords.forEach(rec => {
-            const vendorCode = vendorCodes[rec.data.vendorName] || "UNKNOWN";
-            const encodedDate = encodeDateYYMMDD(rec.data.invoiceDate);
-            const prefix = `SN-${vendorCode}/${encodedDate}/`;
-            // Serial Generation no longer waits on QC/Repair, so receivedQty (not readyQty) is
-            // the count to generate serials for. See the openForm note above for the tradeoff.
-            const qty = Math.max(1, parseInt(rec.data.receivedQty) || 1);
-            const required = isRecSerialRequired(rec);
-
-            const length = !required ? 1 : qty;
-
-            newEntriesMap[rec.id] = Array.from({ length }, (_, idx) => {
-                if (!required) {
-                    if (isCheckingSequence) {
-                        return { serialNo: `${prefix}Loading...` };
-                    } else {
-                        const seqStr = String(currentSeq + idx).padStart(3, "0");
-                        return { serialNo: `${prefix}${seqStr}` };
-                    }
-                } else if (isAutoMode) {
-                    if (isCheckingSequence) {
-                        return { serialNo: `${prefix}Loading...` };
-                    } else {
-                        const seqStr = String(currentSeq + idx).padStart(3, "0");
-                        return { serialNo: `${prefix}${seqStr}` };
-                    }
-                } else {
-                    return { serialNo: prefix };
+            selectedRecords.forEach(rec => {
+                if (!isRecGenerating(rec)) {
+                    newEntriesMap[rec.id] = [];
+                    return;
                 }
+                const vendorCode = vendorCodes[rec.data.vendorName] || "UNKNOWN";
+                const encodedDate = encodeDateYYMMDD(rec.data.invoiceDate);
+                const prefix = `SN-${vendorCode}/${encodedDate}/`;
+                // Serial Generation no longer waits on QC/Repair, so receivedQty (not readyQty) is
+                // the count to generate serials for. See the openForm note above for the tradeoff.
+                const qty = Math.max(1, parseInt(rec.data.receivedQty) || 1);
+                const auto = isRecAuto(rec);
+                const prev = prevMap[rec.id] || [];
+
+                newEntriesMap[rec.id] = Array.from({ length: qty }, (_, idx) => {
+                    if (!auto) return prev[idx]?.auto === false ? prev[idx] : { serialNo: prefix, auto };
+                    if (isCheckingSequence) return { serialNo: `${prefix}Loading...`, auto };
+                    return { serialNo: `${prefix}${String(currentSeq + idx).padStart(3, "0")}`, auto };
+                });
+
+                if (auto && !isCheckingSequence) currentSeq += qty;
             });
 
-            if (!isCheckingSequence && (!required || isAutoMode)) {
-                currentSeq += length;
-            }
+            return newEntriesMap;
         });
-
-        setEntriesMap(newEntriesMap);
-    }, [isAutoMode, isRecSerialRequired, selectedRecords, vendorCodes, startingSequence, isCheckingSequence]);
+        setPreviewContent({});
+    }, [isRecGenerating, isRecAuto, selectedRecords, vendorCodes, startingSequence, isCheckingSequence]);
 
     const updateEntry = useCallback((recordId: string, idx: number, value: string) => {
         setEntriesMap((prev) => {
@@ -1125,19 +1121,9 @@ export default function SerialGeneration() {
                 const itemCode = itemCodeMap[itemName] || "N/A";
                 const recEntries = entriesMap[rec.id] || [];
 
-                let serialsForRecord = [];
+                let serialsForRecord: any[] = [];
 
-                if (!isRecSerialRequired(rec)) {
-                    const entry = recEntries[0];
-                    const serialNo = entry?.serialNo?.trim() || "";
-
-                    serialsForRecord.push({
-                        serialNo: serialNo,
-                        qrLink: null,
-                        warrantyExpiry: rec.data.warrantyExpiry || null,
-                        productExpiry: rec.data.productExpiry || null
-                    });
-                } else {
+                if (isRecGenerating(rec)) {
                     const uploadResults = await Promise.all(recEntries.map(async (entry, idx) => {
                         try {
                             const pngDataUrl = await generateLabelPngDataUrl(
@@ -1168,6 +1154,7 @@ export default function SerialGeneration() {
 
                 recordsToProcess.push({
                     liftNo: rec.data.liftNo,
+                    skipped: !isRecGenerating(rec),
                     serials: serialsForRecord
                 });
             }
@@ -1206,7 +1193,7 @@ export default function SerialGeneration() {
         } finally {
             setIsSubmitting(false);
         }
-    }, [selectedRecords, entriesMap, isRecSerialRequired, refetchActiveTab, itemCodeMap, vendorCodes]);
+    }, [selectedRecords, entriesMap, isRecGenerating, refetchActiveTab, itemCodeMap, vendorCodes]);
 
     const updateDirectEntry = useCallback((idx: number, value: string) => {
         setDirectEntries((prev) => {
@@ -1335,10 +1322,11 @@ export default function SerialGeneration() {
     const formValid = useMemo(() => {
         if (selectedRecords.length === 0) return false;
         return selectedRecords.every(rec => {
+            if (!isRecGenerating(rec)) return true;
             const recEntries = entriesMap[rec.id] || [];
             return recEntries.length > 0 && recEntries.every(e => e.serialNo.trim() !== "" && !e.serialNo.includes("Loading..."));
         });
-    }, [selectedRecords, entriesMap]);
+    }, [selectedRecords, entriesMap, isRecGenerating]);
 
     const renderCell = useCallback((data: any, key: string) => {
         const val = data?.[key];
@@ -1625,33 +1613,6 @@ export default function SerialGeneration() {
                                     <span>Vendor: <span className="font-medium text-gray-700">{selectedRecords[0].data.vendorName}</span></span>
                                     <span>Total Lifts: <span className="font-medium text-gray-700">{selectedRecords.length}</span></span>
                                 </div>
-                                <div className="flex items-center justify-end mt-2 flex-wrap gap-4">
-                                    <div className="flex items-center gap-2">
-                                        <span className="text-sm font-medium text-gray-700">Serial Mode:</span>
-                                        <Button
-                                            type="button"
-                                            size="sm"
-                                            variant={isAutoMode ? "default" : "outline"}
-                                            className={
-                                                !anySelectedRequireSerial
-                                                    ? "bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed min-w-[80px]"
-                                                    : isAutoMode ? "bg-blue-600 hover:bg-blue-700 text-white min-w-[80px]" : "border-amber-500 text-amber-600 hover:bg-amber-50 min-w-[80px]"
-                                            }
-                                            onClick={() => {
-                                                if (anySelectedRequireSerial) {
-                                                    setIsAutoMode(!isAutoMode);
-                                                }
-                                            }}
-                                            disabled={!anySelectedRequireSerial || (isAutoMode && isCheckingSequence)}
-                                        >
-                                            {isAutoMode && isCheckingSequence ? (
-                                                <><Loader2 className="w-3 h-3 animate-spin mr-1.5" />Auto</>
-                                            ) : (
-                                                isAutoMode ? "Auto" : "Manual"
-                                            )}
-                                        </Button>
-                                    </div>
-                                </div>
                             </div>
                         )}
                     </DialogHeader>
@@ -1661,6 +1622,8 @@ export default function SerialGeneration() {
                             {selectedRecords.map((rec) => {
                                 const recEntries = entriesMap[rec.id] || [];
                                 const required = isRecSerialRequired(rec);
+                                const generating = isRecGenerating(rec);
+                                const auto = isRecAuto(rec);
                                 return (
                                     <div key={rec.id} className="border rounded-lg p-3 space-y-3 bg-white shadow-sm">
                                         <div className="bg-slate-50 px-3 py-2 -mx-3 -mt-3 rounded-t-lg border-b flex flex-wrap justify-between items-center text-xs font-semibold text-slate-700">
@@ -1668,7 +1631,7 @@ export default function SerialGeneration() {
                                                 <span>Indent: <span className="font-bold text-slate-900">{rec.data.indentNo}</span></span>
                                                 <span>Lift: <span className="font-bold text-slate-900">{rec.data.liftNo || "-"}</span></span>
                                                 <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide ${required ? "bg-amber-100 text-amber-700" : "bg-slate-200 text-slate-500"}`}>
-                                                    {required ? "Serial required" : "Auto reference"}
+                                                    {required ? "Serial required" : "Serial optional"}
                                                 </span>
                                             </div>
                                             <div className="flex gap-3">
@@ -1677,11 +1640,53 @@ export default function SerialGeneration() {
                                             </div>
                                         </div>
 
+                                        <div className="flex flex-wrap items-center justify-end gap-4 text-sm font-medium text-gray-700">
+                                            {!required && (
+                                                <label className="flex items-center gap-2">
+                                                    Generate Serial:
+                                                    <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant={generating ? "default" : "outline"}
+                                                        aria-pressed={generating}
+                                                        className="min-w-[80px] h-8"
+                                                        onClick={() => setGenerateMap((m) => ({ ...m, [rec.id]: !generating }))}
+                                                    >
+                                                        {generating ? "Yes" : "No"}
+                                                    </Button>
+                                                </label>
+                                            )}
+                                            {generating && (
+                                                <label className="flex items-center gap-2">
+                                                    Serial Mode:
+                                                    <Button
+                                                        type="button"
+                                                        size="sm"
+                                                        variant={auto ? "default" : "outline"}
+                                                        className={`min-w-[80px] h-8 ${auto ? "bg-blue-600 hover:bg-blue-700 text-white" : "border-amber-500 text-amber-600 hover:bg-amber-50"}`}
+                                                        onClick={() => setAutoMap((m) => ({ ...m, [rec.id]: !auto }))}
+                                                        disabled={auto && isCheckingSequence}
+                                                    >
+                                                        {auto && isCheckingSequence && <Loader2 className="w-3 h-3 animate-spin mr-1.5" />}
+                                                        {auto ? "Auto" : "Manual"}
+                                                    </Button>
+                                                </label>
+                                            )}
+                                        </div>
+
+                                        {!generating && (
+                                            <p className="text-xs text-muted-foreground px-1">
+                                                No serials will be generated. This lift will be saved as Skipped.
+                                            </p>
+                                        )}
+
+                                        {generating && (
                                         <div className="grid grid-cols-12 gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wide px-1 py-1 border-b">
                                             <div className="col-span-1 text-center">#</div>
                                             <div className="col-span-10">Serial No. *</div>
                                             <div className="col-span-1 text-center">QR</div>
                                         </div>
+                                        )}
 
                                         <div className="space-y-2">
                                             {recEntries.map((entry, idx) => (
@@ -1693,10 +1698,10 @@ export default function SerialGeneration() {
                                                         <Input
                                                             value={entry.serialNo}
                                                             onChange={(e) => updateEntry(rec.id, idx, e.target.value)}
-                                                            placeholder={isAutoMode ? "Auto-generated" : "Enter Serial Number"}
-                                                            className={`h-8 text-sm ${isAutoMode || !required ? "bg-slate-50 font-mono" : ""}`}
+                                                            placeholder={auto ? "Auto-generated" : "Enter Serial Number"}
+                                                            className={`h-8 text-sm ${auto ? "bg-slate-50 font-mono" : ""}`}
                                                             required
-                                                            readOnly={isAutoMode || !required}
+                                                            readOnly={auto}
                                                         />
                                                     </div>
                                                     <div className="col-span-1 flex justify-center">
@@ -1708,7 +1713,7 @@ export default function SerialGeneration() {
                                                                     size="sm"
                                                                     className="h-8 w-8 p-0"
                                                                     onClick={() => handlePreview(rec.id, idx)}
-                                                                    disabled={!entry.serialNo.trim() || !required}
+                                                                    disabled={!entry.serialNo.trim()}
                                                                 >
                                                                     <Eye className="h-4 w-4" />
                                                                 </Button>
@@ -1745,7 +1750,7 @@ export default function SerialGeneration() {
                             <Button type="submit" disabled={!formValid || isSubmitting}>
                                 {isSubmitting
                                     ? <><Loader2 className="w-4 h-4 mr-2 animate-spin" />Submitting...</>
-                                    : `Submit (${selectedRecords.reduce((acc, rec) => acc + (entriesMap[rec.id]?.length || 0), 0)} items across ${selectedRecords.length} lift${selectedRecords.length > 1 ? "s" : ""})`
+                                    : `Submit (${selectedRecords.reduce((acc, rec) => acc + (entriesMap[rec.id]?.length || 0), 0)} serials, ${selectedRecords.filter((rec) => !isRecGenerating(rec)).length} skipped)`
                                 }
                             </Button>
                         </DialogFooter>

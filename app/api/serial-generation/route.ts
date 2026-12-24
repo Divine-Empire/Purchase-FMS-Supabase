@@ -48,7 +48,8 @@ export async function GET(request: NextRequest) {
       const { data: serials, error } = await supabase
         .from("pfms_serial-number")
         .select("serialNo")
-        .eq("liftNo", liftNo);
+        .eq("liftNo", liftNo)
+        .eq("skipped", false);
       if (error) throw error;
       return NextResponse.json({ success: true, serials: (serials || []).map(s => s.serialNo) });
     }
@@ -209,7 +210,7 @@ async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
 
   const [{ data: pageSerials }, { data: ledgerRows }] = await Promise.all([
     liftNos.length
-      ? supabase.from("pfms_serial-number").select("liftNo, serialNo, qrLink, timestamp").in("liftNo", liftNos)
+      ? supabase.from("pfms_serial-number").select("liftNo, serialNo, qrLink, timestamp, skipped").in("liftNo", liftNos)
       : Promise.resolve({ data: [] as any[] }),
     liftNos.length
       ? supabase.from("pfms_lift_qc_resolution").select("liftNo, passedQty, repairedQty").in("liftNo", liftNos)
@@ -273,7 +274,8 @@ async function fetchTabPage(request: NextRequest, tab: "pending" | "history") {
         productExpiry: r.productExpiryDate || "",
         planned: r.plannedSerialGen || "",
         actual: liftSerials.length > 0 ? liftSerials[0].timestamp : null,
-        serials: liftSerials.map((s: any) => ({ serialNo: s.serialNo, qrLink: s.qrLink })),
+        skipped: liftSerials.some((s: any) => s.skipped),
+        serials: liftSerials.filter((s: any) => !s.skipped).map((s: any) => ({ serialNo: s.serialNo, qrLink: s.qrLink })),
         purchaser: r.purchaser || null,
         warehouseLocation: r.warehouseLocation || "",
       },
@@ -437,8 +439,48 @@ export async function POST(request: NextRequest) {
     const plannedWarrantyClaim = await calculatePlannedTime("warranty-claim");
     const serialsToInsert = [];
 
+    // "Generate = No" is only allowed for items not flagged srn_required.
+    const skippedLiftNos: string[] = records.filter((r: any) => r.skipped).map((r: any) => r.liftNo);
+    if (skippedLiftNos.length > 0) {
+      const { data: liftRows, error: liftError } = await supabase
+        .from("pfms_lift")
+        .select("liftNo, indent:pfms_indent_generation(itemName)")
+        .in("liftNo", skippedLiftNos);
+      if (liftError) throw liftError;
+      const itemNames = (liftRows || []).map((l: any) => l.indent?.itemName).filter(Boolean);
+      const { data: items, error: itemsError } = await ltoSupabase
+        .from("lto_items")
+        .select(`item_name, ${COMMON_FIELDS_EMBED}`)
+        .in("item_name", itemNames);
+      if (itemsError) throw itemsError;
+      const required = (items || []).filter((i: any) => i.lto_item_commons?.srn_required === true);
+      if (required.length > 0) {
+        return NextResponse.json({
+          success: false,
+          error: `Serial generation is mandatory for: ${required.map((i: any) => i.item_name).join(", ")}`,
+        }, { status: 400 });
+      }
+    }
+
     for (const record of records) {
       const liftNo = record.liftNo;
+      if (record.skipped) {
+        // Marker row only: no warranty/planned dates, so Warranty Claim ignores it.
+        serialsToInsert.push({
+          id: randomUUID(),
+          timestamp: now,
+          liftNo,
+          serialNo: `SKIPPED-${liftNo}`,
+          qrLink: null,
+          warrantyExpiry: null,
+          productExpiry: null,
+          plannedWarrantyClaim: null,
+          skipped: true,
+          createdAt: now,
+          updatedAt: now
+        });
+        continue;
+      }
       for (const s of record.serials) {
         serialsToInsert.push({
           id: randomUUID(),
@@ -449,6 +491,7 @@ export async function POST(request: NextRequest) {
           warrantyExpiry: s.warrantyExpiry ? getLocalTimestamp(s.warrantyExpiry) : null,
           productExpiry: s.productExpiry ? getLocalTimestamp(s.productExpiry) : null,
           plannedWarrantyClaim: plannedWarrantyClaim,
+          skipped: false,
           createdAt: now,
           updatedAt: now
         });
@@ -487,7 +530,7 @@ export async function POST(request: NextRequest) {
     // (best-effort; IMS's Sync picks it up otherwise). No godown is taken
     // here on purpose: the qty was booked IN at the receiving godown at
     // Material Received, and serials must sit in that same place.
-    const liftNos = Array.from(new Set(serialsToInsert.map((s) => s.liftNo)));
+    const liftNos = Array.from(new Set(serialsToInsert.filter((s) => !s.skipped).map((s) => s.liftNo)));
     if (liftNos.length > 0) await pushToIms("pfms-serials", { liftNos });
 
     return NextResponse.json({ success: true });

@@ -65,7 +65,7 @@ async function fetchRawDashboardData(): Promise<RawDashboardData> {
             plannedSerialGen,
             transporterFollowUp:"pfms_transporter-follow-up"(status),
             materialReceived:"pfms_material-received"(invoiceNumber, invoiceDate, receivedQty, receivedItemImage, billAttachment, qcRequired, timestamp, plannedMaterialTesting, plannedTallyEntry),
-            serials:"pfms_serial-number"(id, serialNo, warrantyExpiry),
+            serials:"pfms_serial-number"(id, serialNo, warrantyExpiry, skipped),
             tallyEntry:"pfms_tally-entry"(plannedInvoiceHO),
             submitInvoiceHO:"pfms_submit-invoice-ho"(plannedInvoice),
             submitInvoice:"pfms_submit-invoice"(plannedVerification),
@@ -512,7 +512,7 @@ function computeDashboardData(
 
         // Serials warranty tracking list
         if (!countsOnly) {
-          for (const s of serials) {
+          for (const s of serials.filter((x: any) => !x.skipped)) {
             warrantyItems.push({
               indentNo: indentNo,
               liftNo: lift.liftNo,

@@ -15,6 +15,7 @@ export async function GET(request: NextRequest) {
       .from("pfms_serial-number")
       .select("serialNo")
       .eq("liftNo", liftNo)
+      .eq("skipped", false)
       .order("serialNo");
     if (error) throw error;
 

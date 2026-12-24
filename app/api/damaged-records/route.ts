@@ -29,7 +29,7 @@ export async function GET() {
             )
           ),
           serials:"pfms_serial-number" (
-            serialNo
+            serialNo, skipped
           )
         )
       `)
@@ -42,7 +42,7 @@ export async function GET() {
       const indent = lift.indent || {};
       const poEntry = indent.poEntry || {};
       const negotiation = indent.negotiation || {};
-      const serialList = lift.serials || [];
+      const serialList = (lift.serials || []).filter((s: any) => !s.skipped);
 
       return {
         indentNo: indent.indentNo || "-",

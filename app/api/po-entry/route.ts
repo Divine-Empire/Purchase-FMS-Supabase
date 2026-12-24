@@ -87,6 +87,20 @@ export async function GET(request: NextRequest) {
     const role = searchParams.get("role");
     const records = searchParams.get("records") || "ALL";
 
+    // PO form duplicate warning: same PO Number ignoring case, spaces and symbols.
+    const checkPo = searchParams.get("checkPo");
+    if (checkPo !== null) {
+      const chars = checkPo.toLowerCase().replace(/[^a-z0-9]/g, "").split("");
+      if (chars.length === 0) return NextResponse.json({ success: true, matches: [] });
+      const sep = "[^a-z0-9]*";
+      const { data: dupRows, error: dupError } = await supabase
+        .from("pfms_po-entry")
+        .select("poNumber")
+        .filter("poNumber", "imatch", `^${sep}${chars.join(sep)}${sep}$`);
+      if (dupError) throw dupError;
+      return NextResponse.json({ success: true, matches: [...new Set((dupRows || []).map((r: any) => r.poNumber))] });
+    }
+
     // Admin History-edit tool: every indent sharing one PO Number, with enough context
     // (approvedQty, selected vendor + its Update-3-Vendors rate) to edit Basic Value/GST%
     // per item and cascade the resulting rate back into Update-3-Vendors — see

@@ -142,6 +142,23 @@ export default function Stage5() {
   const [commonPONumber, setCommonPONumber] = useState("");
   const [commonPOCopy, setCommonPOCopy] = useState<File | null>(null);
 
+  // Duplicate PO Number warning (does not block submit).
+  const debouncedPONumber = useDebounce(commonPONumber.trim(), 400);
+  const [poDup, setPoDup] = useState<{ query: string; matches: string[] }>({ query: "", matches: [] });
+  useEffect(() => {
+    if (!open || !debouncedPONumber) return;
+    const controller = new AbortController();
+    fetch(`/api/po-entry?checkPo=${encodeURIComponent(debouncedPONumber)}`, { signal: controller.signal })
+      .then((res) => res.json())
+      .then((json) => setPoDup({ query: debouncedPONumber, matches: json.matches || [] }))
+      .catch((e) => {
+        if (e.name !== "AbortError") console.error("PO duplicate check failed:", e);
+      });
+    return () => controller.abort();
+  }, [open, debouncedPONumber]);
+  // Hide a result that no longer matches what is typed.
+  const poDupMatches = poDup.query === commonPONumber.trim() ? poDup.matches : [];
+
   // Shared Packaging/Forwarding fields
   const [commonPkgAmount, setCommonPkgAmount] = useState("");
   const [commonPkgGST, setCommonPkgGST] = useState("");
@@ -855,6 +872,11 @@ export default function Stage5() {
                   placeholder="PO-2025-001"
                   className="bg-card border-input"
                 />
+                {poDupMatches.length > 0 && (
+                  <p role="alert" className="text-sm font-semibold text-red-600">
+                    {poDupMatches.join(", ")} already exists, please verify before submitting.
+                  </p>
+                )}
               </div>
             </div>
 

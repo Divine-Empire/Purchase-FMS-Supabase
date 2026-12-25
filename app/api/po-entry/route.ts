@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/utils/supabase/server";
+import { ltoSupabase } from "@/utils/supabase/lto-server";
 import { randomUUID } from "crypto";
 import { calculatePlannedTime, getLocalTimestamp } from "@/app/api/helper/plannedCalculator";
 import { canViewPurchaserRecord } from "@/lib/utils";
@@ -86,6 +87,22 @@ export async function GET(request: NextRequest) {
     const sortDesc = searchParams.get("sort") === "desc";
     const role = searchParams.get("role");
     const records = searchParams.get("records") || "ALL";
+
+    // PO form HSN prefill: item name -> HSN of its common item (lto_item_commons).
+    const hsnFor = searchParams.getAll("hsnFor");
+    if (hsnFor.length > 0) {
+      const { data: items, error: hsnError } = await ltoSupabase
+        .from("lto_items")
+        .select("item_name, lto_item_commons(hsn_code)")
+        .in("item_name", hsnFor);
+      if (hsnError) throw hsnError;
+      const hsn: Record<string, string> = {};
+      for (const i of (items || []) as any[]) {
+        const code = i.lto_item_commons?.hsn_code?.trim();
+        if (code) hsn[i.item_name] = code;
+      }
+      return NextResponse.json({ success: true, hsn });
+    }
 
     // PO form duplicate warning: same PO Number ignoring case, spaces and symbols.
     const checkPo = searchParams.get("checkPo");
@@ -373,6 +390,31 @@ export async function POST(request: NextRequest) {
           .eq("indentNo", recordIndentNo);
       }
 
+      // Backfill an entered/changed HSN to the item master (shared by the Basic/Lite/UT siblings).
+      // The PO is already saved, so a failure is reported back, not thrown.
+      let hsnError: string | null = null;
+      for (const item of records) {
+        const hsn = String(item.hsn || "").trim();
+        if (!hsn || !item.itemName) continue;
+        const { data: row, error: findError } = await ltoSupabase
+          .from("lto_items")
+          .select("common_uuid, lto_item_commons(hsn_code)")
+          .eq("item_name", item.itemName)
+          .maybeSingle();
+        const { common_uuid, lto_item_commons } = (row || {}) as any;
+        let error = findError;
+        if (common_uuid && lto_item_commons?.hsn_code !== hsn) {
+          ({ error } = await ltoSupabase
+            .from("lto_item_commons")
+            .update({ hsn_code: hsn, updated_at: new Date().toISOString(), updated_by: body.by || "pfms-po-entry" })
+            .eq("uuid", common_uuid));
+        }
+        if (error) {
+          console.error("HSN backfill failed:", item.itemName, error);
+          hsnError = error.message;
+        }
+      }
+
       // OTP orders this PO covers (ticked in the PO form). The PO is already saved, so an OTP
       // failure is reported back, not thrown: the purchaser sees it and the PO stays intact.
       // pfms_indent_no = the PO line's own indent, which OTP later asks status for.
@@ -383,9 +425,9 @@ export async function POST(request: NextRequest) {
         qty: Number(a.qty),
         pfms_indent_no: a.recordId.length > 36 ? a.recordId.substring(0, a.recordId.length - 37) : a.recordId,
       }));
-      if (otpRows.length === 0) return NextResponse.json({ success: true });
+      if (otpRows.length === 0) return NextResponse.json({ success: true, hsnError });
       const otp = await callOtp({ body: { poNumber, by: body.by || null, rows: otpRows } });
-      return NextResponse.json({ success: true, otpLinked: otp.ok ? otpRows.length : 0, otpError: otp.ok ? null : otp.error });
+      return NextResponse.json({ success: true, hsnError, otpLinked: otp.ok ? otpRows.length : 0, otpError: otp.ok ? null : otp.error });
     }
 
     return NextResponse.json({ success: false, error: "Invalid action" }, { status: 400 });

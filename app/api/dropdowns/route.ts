@@ -480,10 +480,14 @@ export async function GET(request: Request) {
     }
 
     // Lightweight, cacheable option list for the "Location" filter every stage page's
-    // filter bar uses (filters indents by pfms_indent_generation.warehouseLocation) — just
-    // the "Wharehouse" dropdown category, not the full combined payload below.
+    // filter bar uses (filters indents by pfms_indent_generation.warehouseLocation), not the
+    // full combined payload below.
     if (section === "warehouses") {
-      const warehouseOptions = await fetchDropdownCategoryOptions("Wharehouse");
+      // Filter options = locations indents actually have (forms use the master list instead).
+      const rows = await fetchAllRows("pfms_indent_generation", "warehouseLocation", supabase, (q) =>
+        q.order("id")
+      );
+      const warehouseOptions = Array.from(new Set(rows.map((r: any) => r.warehouseLocation).filter(Boolean))).sort();
       return NextResponse.json({ success: true, data: { warehouseOptions } });
     }
 

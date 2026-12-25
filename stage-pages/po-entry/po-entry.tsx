@@ -394,6 +394,23 @@ export default function Stage5() {
     setCommonPkgGST("");
     setOpen(true);
 
+    // Prefill HSN from the item master; never overwrite what the user already typed.
+    const hsnQuery = new URLSearchParams(recs.map((r) => ["hsnFor", r.data.itemName]));
+    fetch(`/api/po-entry?${hsnQuery}`)
+      .then((res) => res.json())
+      .then((json) => {
+        if (!json.success) return;
+        setBulkFormData((prev) => {
+          const next = { ...prev };
+          for (const r of recs) {
+            const hsn = json.hsn[r.data.itemName];
+            if (hsn && next[r.id] && !next[r.id].hsn) next[r.id] = { ...next[r.id], hsn };
+          }
+          return next;
+        });
+      })
+      .catch((err) => console.error("HSN prefill failed:", err));
+
     // Load OTP orders waiting for these items; an order whose own PFMS indent is this
     // PO line comes pre-ticked with its full pending qty.
     setOtpPick({});
@@ -524,6 +541,7 @@ export default function Stage5() {
             basicValue: data.basicValue,
             totalWithTax: finalTotalWithTax,
             hsn: data.hsn,
+            itemName: record.data.itemName,
             gst: data.gst,
           };
         });
@@ -545,6 +563,9 @@ export default function Stage5() {
 
         const result = await res.json();
         if (!result.success) throw new Error(result.error || "Failed to submit PO Entry");
+        if (result.hsnError) {
+          toast.error("PO saved, but HSN was NOT updated in Item Master", { description: result.hsnError, duration: 12000 });
+        }
         if (result.otpError) {
           toast.error("PO saved, but OTP orders were NOT linked", { description: result.otpError, duration: 12000 });
         } else if (result.otpLinked) {
